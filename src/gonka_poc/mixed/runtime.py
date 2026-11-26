@@ -469,7 +469,9 @@ def build_unified_mixed_batch_inputs(
             0, decode_offs,
             pinned_to_device(decode_positions, unified_positions.dtype,
                              runner.device))
-        poc_position_mask.index_fill_(0, decode_offs, True)
+        # scatter_, not index_fill_: the Habana bridge has no bool index_fill_.
+        poc_position_mask.scatter_(
+            0, decode_offs, torch.ones_like(decode_offs, dtype=torch.bool))
     # Chain tensors for this step. base_seeds is constant per nonce, and prev_k is
     # what the previous step's snap already produced for the SAME rows in the SAME
     # order — catting B one-element tensors every step was O(B) host work on the

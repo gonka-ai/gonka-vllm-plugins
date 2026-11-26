@@ -97,8 +97,10 @@ class PoCRunnerBridge:
         # an untouched model. That is what lets one process serve both schemes
         # and lets the chain pick per request instead of per launch.
         from gonka_poc.mixed.native import attach_native_poc
+        from gonka_poc.poc import host_random
 
         runner = self.runner
+        host_random.install_if_needed(runner.device)
         inner, layers, tried = _decoder_owner(model)
         if layers is None:
             raise RuntimeError(

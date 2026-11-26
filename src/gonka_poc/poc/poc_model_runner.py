@@ -335,7 +335,8 @@ def execute_poc_forward(
     # Pre-forward sync
     if tp_group.world_size > 1:
         dist.barrier(group=tp_group.cpu_group)
-    torch.cuda.synchronize()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
 
     _ensure_layer_hooks(worker, block_hash, hidden_size)
 
