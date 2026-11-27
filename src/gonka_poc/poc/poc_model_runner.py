@@ -145,8 +145,24 @@ def _borrowed_layout(
     return slot_mapping, block_table
 
 
-def _inplace_layout(batch_size, seq_len, g_block, device):
-    """Legacy in-place slot_mapping + block_table over blocks ``1..N``.
+def exclusive_kv_blocks(model_runner) -> bool:
+    """Whether every KV cache group needs blocks of its own in a PoC forward.
+
+    The engine's groups alias the same bytes: a block belongs to one group at
+    a time. The layouts here lay a sequence over the same blocks in every
+    group, which holds while no layer reads a cache back after a cache of
+    another group was written. A backend whose layers do sets
+    ``exclusive_kv_blocks``; its groups then get ranges of their own, in
+    place only.
+    """
+    return any(
+        getattr(group.backend, "exclusive_kv_blocks", False)
+        for groups in model_runner.attn_groups for group in groups)
+
+
+def _inplace_layout(batch_size, seq_len, g_block, device, first_block=1):
+    """Legacy in-place slot_mapping + block_table over blocks ``1..N``, or
+    from ``first_block`` on.
 
     Block 0 is never used: it is vLLM's null block (``BlockPool.null_block``,
     ``NULL_BLOCK_ID == 0``), the placeholder the engine hands out as padding
@@ -163,11 +179,12 @@ def _inplace_layout(batch_size, seq_len, g_block, device):
     blocks_per_seq = math.ceil(seq_len / g_block)
     padded = blocks_per_seq * g_block
     base = (torch.arange(batch_size, dtype=torch.long, device=device)
-            * padded + g_block).repeat_interleave(seq_len)
+            * padded + first_block * g_block).repeat_interleave(seq_len)
     slot_mapping = base + torch.arange(
         seq_len, dtype=torch.long, device=device).repeat(batch_size)
     block_table = torch.arange(
-        1, batch_size * blocks_per_seq + 1, dtype=torch.int32, device=device
+        first_block, first_block + batch_size * blocks_per_seq,
+        dtype=torch.int32, device=device
     ).view(batch_size, blocks_per_seq)
     return slot_mapping, block_table
 
@@ -214,19 +231,39 @@ def _create_v1_attn_metadata(batch_size, seq_len, device, worker, positions,
     seq_lens_cpu = torch.full((batch_size,), seq_len, dtype=torch.int32, device="cpu")
     num_computed_cpu = torch.zeros(batch_size, dtype=torch.int32, device="cpu")
 
-    def _layout(g_block, m_block):
+    # A range of blocks per KV cache group, for a model that needs it.
+    first_block: dict = {}
+    if exclusive_kv_blocks(worker.model_runner):
+        if borrowed_block_ids is not None:
+            raise ValueError(
+                "PoC lease: KV cache groups with blocks of their own run "
+                "in place only")
+        block = 1
+        for gid, groups in enumerate(worker.model_runner.attn_groups):
+            if groups:
+                first_block[gid] = block
+                block += batch_size * math.ceil(
+                    seq_len / groups[0].kv_cache_spec.block_size)
+        num_blocks = worker.model_runner.kv_cache_config.num_blocks
+        if block > num_blocks:
+            raise ValueError(
+                f"PoC in-place layout needs {block} KV blocks for "
+                f"{batch_size} x {seq_len} tokens, the pool has {num_blocks}")
+
+    def _layout(g_block, m_block, gid):
         if borrowed_block_ids is not None:
             return _borrowed_layout(
                 batch_size, seq_len, g_block, m_block,
                 borrowed_block_ids, int(borrowed_stripe or 0), device)
-        return _inplace_layout(batch_size, seq_len, g_block, device)
+        return _inplace_layout(
+            batch_size, seq_len, g_block, device, first_block.get(gid, 1))
 
     layouts = {}
 
-    def _layout_for_block_size(g_block, m_block):
-        key = (g_block, m_block)
+    def _layout_for_block_size(g_block, m_block, gid=None):
+        key = (g_block, m_block, gid if first_block else None)
         if key not in layouts:
-            layouts[key] = _layout(g_block, m_block)
+            layouts[key] = _layout(g_block, m_block, gid)
         return layouts[key]
 
     def _common_metadata_for_layout(slot_mapping, block_table):

@@ -108,7 +108,13 @@ async def poc_validation_available(engine_client: Any) -> bool:
             "execute_poc_borrow_compat", timeout=30)
         scratch_capable = any(
             (r or {}).get("scratch_capable", True) for r in ranks)
-        if not scratch_capable:
+        exclusive = any(
+            (r or {}).get("exclusive_kv_blocks", False) for r in ranks)
+        if exclusive:
+            logger.info(
+                "PoC borrowed-lease validation disabled: the model's KV "
+                "cache groups need blocks of their own")
+        elif not scratch_capable:
             # Zero-block borrow: exercises the full RPC path; returns None
             # (needed <= 0) iff the surface is present and reachable.
             await compat.borrow_poc_blocks(engine_client, 0, 1)

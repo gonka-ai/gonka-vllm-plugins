@@ -171,11 +171,12 @@ def build_attn_metadata_per_group(
     Args:
         model_runner: live ``GPUModelRunner`` instance from the worker.
         layout_for_block_size: callable ``(block_size:int,
-            manager_block_size:int) -> (slot_mapping, block_table)``; the
-            caller owns the tensor math and may cache per block size.
-            ``block_size`` is the group's KERNEL block size (slot units),
-            ``manager_block_size`` the pool-unit size used to expand a
-            borrowed block lease.
+            manager_block_size:int, kv_cache_group:int) -> (slot_mapping,
+            block_table)``; the caller owns the tensor math and may cache per
+            block size. ``block_size`` is the group's KERNEL block size (slot
+            units), ``manager_block_size`` the pool-unit size used to expand a
+            borrowed block lease, ``kv_cache_group`` the index of the group,
+            for a caller that gives every group blocks of its own.
         common_metadata_for_layout: callable ``(slot_mapping, block_table) ->
             CommonAttentionMetadata`` (normally a partial application of
             :func:`build_common_attention_metadata`).
@@ -188,7 +189,7 @@ def build_attn_metadata_per_group(
     attn_metadata_dict: dict = {}
     slot_mapping_dict: dict = {}
 
-    for kv_cache_group_attn_groups in model_runner.attn_groups:
+    for gid, kv_cache_group_attn_groups in enumerate(model_runner.attn_groups):
         for attn_group in kv_cache_group_attn_groups:
             builder = attn_group.get_metadata_builder(0)
             spec = getattr(builder, "kv_cache_spec", None)
@@ -199,7 +200,7 @@ def build_attn_metadata_per_group(
             # block_size above may be its kernel split (r = m/g).
             manager_block_size = attn_group.kv_cache_spec.block_size
             slot_mapping, block_table = layout_for_block_size(
-                block_size, manager_block_size)
+                block_size, manager_block_size, gid)
             metadata = builder.build(
                 common_prefix_len=0,
                 common_attn_metadata=common_metadata_for_layout(

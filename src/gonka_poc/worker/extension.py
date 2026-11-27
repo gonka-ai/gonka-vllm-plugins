@@ -161,8 +161,13 @@ class PoCWorkerExtension:
         buffer on every path, so a leased forward derives exactly what the
         in-place forward derives. Kept as an RPC so older API-server code
         that probes it keeps working.
+
+        ``exclusive_kv_blocks``: the model's KV cache groups need blocks of
+        their own, which only the in-place layout gives them.
         """
+        from gonka_poc.poc.poc_model_runner import exclusive_kv_blocks
         return {"scratch_capable": False,
+                "exclusive_kv_blocks": exclusive_kv_blocks(self.model_runner),
                 "rank": int(getattr(self, "rank", -1))}
 
 

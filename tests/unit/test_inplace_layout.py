@@ -47,3 +47,15 @@ def test_slot_table_consistency(g_block, seq_len):
             assert slot % g_block == t % g_block
     # Every slot is unique across the whole batch.
     assert slot_mapping.unique().numel() == slot_mapping.numel()
+
+
+@pytest.mark.parametrize("first_block", [1, 5, 4097])
+def test_first_block_moves_the_whole_range(first_block):
+    """A KV cache group that needs blocks of its own starts at ``first_block``:
+    the same layout, every block id and slot shifted by the same amount."""
+    batch, seq_len, g_block = 3, 100, 16
+    base_slots, base_table = _inplace_layout(batch, seq_len, g_block, device="cpu")
+    slots, table = _inplace_layout(
+        batch, seq_len, g_block, device="cpu", first_block=first_block)
+    assert torch.equal(table, base_table + (first_block - 1))
+    assert torch.equal(slots, base_slots + (first_block - 1) * g_block)
