@@ -39,6 +39,12 @@ logger = init_logger(__name__)
 # as stat_test.dist_threshold, exactly like the prefill L2 threshold, so a validator
 # cannot move its own floor through the environment.
 
+def stronger_rng(poc_params) -> bool:
+    """poc_stronger_rng for this request; vLLM builds whose PoCParams predate
+    the field cannot carry it (see generate_queue: such a request is refused)."""
+    return bool(getattr(poc_params, "poc_stronger_rng", False))
+
+
 def _vector_artifact_cfg(runner) -> bool:
     """poc_vector_artifacts enabled? The dim is the PoC's own k_dim and the window
     is every step — no separate knobs (retired poc_vector_artifact_steps/_dim).
@@ -378,7 +384,8 @@ def build_unified_mixed_batch_inputs(
                 if st.base_seeds is None:
                     st.base_seeds = decode_base_seeds(
                         poc_params.block_hash, poc_params.public_key,
-                        [poc_params.nonce], runner.device)
+                        [poc_params.nonce], runner.device,
+                        wide=stronger_rng(poc_params))
                 decode_embed_jobs.append(
                     (st, decode_step, offset,
                      (poc_params.block_hash, poc_params.public_key,
@@ -407,15 +414,23 @@ def build_unified_mixed_batch_inputs(
             else:
                 # Prefill (prefill-only PoC, or the prefill step of a decode-PoC).
                 poc_len = num_tokens
-                poc_embeds = generate_inputs(
-                    poc_params.block_hash,
-                    poc_params.public_key,
-                    [poc_params.nonce],
-                    dim=hidden_size,
-                    seq_len=poc_len,
-                    device=runner.device,
-                    dtype=runner.dtype,
-                ).squeeze(0)  # [poc_len, hidden]
+                if stronger_rng(poc_params):
+                    from gonka_poc.poc.decode_random import (
+                        generate_decode_prompt_wide)
+                    poc_embeds = generate_decode_prompt_wide(
+                        poc_params.block_hash, poc_params.public_key,
+                        poc_params.nonce, dim=hidden_size, seq_len=poc_len,
+                        device=runner.device, dtype=runner.dtype)
+                else:
+                    poc_embeds = generate_inputs(
+                        poc_params.block_hash,
+                        poc_params.public_key,
+                        [poc_params.nonce],
+                        dim=hidden_size,
+                        seq_len=poc_len,
+                        device=runner.device,
+                        dtype=runner.dtype,
+                    ).squeeze(0)  # [poc_len, hidden]
                 unified_embeds[offset:offset + poc_len] = poc_embeds
                 unified_positions[offset:offset + poc_len] = torch.arange(
                     poc_len, device=runner.device, dtype=chat_positions.dtype
@@ -599,7 +614,8 @@ def process_poc_outputs_from_hidden(
         # (prev_k_t) stays on device until end-of-sequence (emit-once).
         if st.base_seeds is None:
             st.base_seeds = decode_base_seeds(
-                poc_params.block_hash, poc_params.public_key, [nonce], runner.device)
+                poc_params.block_hash, poc_params.public_key, [nonce], runner.device,
+                wide=stronger_rng(poc_params))
         sph0 = random_pick_indices_decode(
             poc_params.block_hash, poc_params.public_key, [nonce],
             hidden_size, SPHERE_DIM, runner.device)

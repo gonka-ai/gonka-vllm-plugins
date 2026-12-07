@@ -122,7 +122,10 @@ if triton is not None:
         pk = tl.load(pk_ptr + row).to(tl.int64)
         step = tl.load(step_ptr + row).to(tl.int64)
         key = ((pk & M) * MIXA + (step * MIXB + SALT)) & M
-        seed = _murmur(key, tl.load(base_ptr + row).to(tl.int64))
+        base = tl.load(base_ptr + row).to(tl.int64)
+        seed = _murmur(key, base)
+        hi = base >> 32
+        seed = tl.where(hi != 0, _murmur(seed, hi), seed)  # decode_random._step_seeds
         first = cols < NP
         i1 = tl.where(first, cols, cols - NP).to(tl.int64)
         i2 = tl.where(first, cols + NP, cols).to(tl.int64)

@@ -506,7 +506,8 @@ class PoCNativeState:
         # never the step; routing also depends on step so it is refreshed
         # separately, per step, via set_routing.)
 
-    def set_routing(self, row_hashes, row_nonces, row_steps) -> None:
+    def set_routing(self, row_hashes, row_nonces, row_steps,
+                    row_route_pks=None) -> None:
         """Refresh PER-ROW seeded router logits — MANDATORY for MoE. EFFICIENT (the
         K-calc discipline):
           * the sha256 BASE (block_hash,nonce,layer) is hashed ONCE per mapping and
@@ -516,10 +517,13 @@ class PoCNativeState:
             static buffer IN PLACE.
         So per step there is NO host string-hashing, NO device->host sync, and the
         captured graph (which only READS the buffer) needs no recapture. Rows with
-        block_hash None get base 0 (masked out anyway)."""
+        block_hash None get base 0 (masked out anyway). row_route_pks[i] is the
+        participant key a poc_stronger_rng row binds its routes to, else None."""
         if not self._route_base:
             return
-        base_key = (tuple(row_hashes), tuple(row_nonces))
+        if row_route_pks is None:
+            row_route_pks = [None] * len(row_hashes)
+        base_key = (tuple(row_hashes), tuple(row_nonces), tuple(row_route_pks))
         if base_key != self._base_key:                       # rebuild cached base (host, ONCE/mapping)
             # The sha256 base depends only on (block_hash, nonce, layer), never
             # on the row, so memoize it: prefill rows are tokens, thousands per
@@ -532,31 +536,32 @@ class PoCNativeState:
             n_layers = len(self._route_base)
             uniq: dict = {}
             row_col = [0] * n_rows
-            for _r, (bh, nz) in enumerate(zip(row_hashes, row_nonces)):
+            for _r, (bh, nz, rpk) in enumerate(
+                    zip(row_hashes, row_nonces, row_route_pks)):
                 if bh is None:
                     continue
-                k = (bh, nz)
+                k = (bh, nz, rpk)
                 j = uniq.get(k)
                 if j is None:
                     j = len(uniq) + 1
                     uniq[k] = j
                 row_col[_r] = j
             tab = [[0] * (len(uniq) + 1) for _ in range(n_layers)]
-            # Scoped by block_hash, one entry per NONCE holding the per-layer
-            # bases. A new round brings a new hash, which makes the previous
+            # Scoped by block_hash, one entry per (NONCE, route key) holding the
+            # per-layer bases. A new round brings a new hash, which makes the previous
             # round's entries unreachable (the key contains the hash) — so bound
             # the memo by SCOPES rather than by a nonce count: garbage is at most
             # a few dead rounds, and no live scope is dropped. Evicting everything
             # absent from the current mapping would be tighter but thrashes, since
             # rows carry their own hash and two rounds can interleave step to step.
-            for (bh, nz), j in uniq.items():
+            for (bh, nz, rpk), j in uniq.items():
                 scope = cache.get(bh)
                 if scope is None:
                     scope = cache[bh] = {}
-                vals = scope.get(nz)
+                vals = scope.get((nz, rpk))
                 if vals is None:
-                    vals = scope[nz] = tuple(
-                        _seed_from_string(route_base_seed(bh, nz, i))
+                    vals = scope[(nz, rpk)] = tuple(
+                        _seed_from_string(route_base_seed(bh, nz, i, rpk))
                         for i in range(n_layers))
                 for i in range(n_layers):
                     tab[i][j] = vals[i]
