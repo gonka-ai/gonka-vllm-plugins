@@ -150,6 +150,11 @@ Starts a continuous generation round (multi-node, multi-group). Body:
 * `params.model` MUST match the deployed `--model` flag (or one of the
   `--served-model-name` aliases) -- mismatch returns 409.
 * `url` is the callback prefix. Returns `{"status": "OK", "pow_status": {"status": "GENERATING"}}`.
+* `poc_stronger_rng` -- the chain's `poc_stronger_rng_enabled`; prover and
+  validator must send the same value. It applies to prefill only, which then
+  draws its inputs from all 256 bits of the seed hash. Decode ignores it: its
+  base seed is always 63 bits, routing is seeded with `public_key` and the
+  prompt comes from its own hash domain.
 
 ### `POST /api/v1/pow/generate`
 

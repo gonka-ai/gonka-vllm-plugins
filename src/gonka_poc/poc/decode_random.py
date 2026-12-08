@@ -6,6 +6,7 @@ v0.1.x -- so the decode scheme may not add a parameter, a branch or an
 allocation to it. Shared primitives are imported, never copied: both schemes
 must hash and draw through the exact same code.
 """
+import hashlib
 import logging
 import math
 from typing import List, Optional
@@ -14,6 +15,7 @@ import torch
 
 from gonka_poc.poc.gpu_random import (
     _batched_murmur3_32,
+    _normal,
     _seed_from_string,
 )
 
@@ -42,16 +44,59 @@ def pinned_to_device(vals, dtype, device):
     return torch.tensor(vals, dtype=dtype, pin_memory=cuda).to(device, non_blocking=cuda)
 
 
+def wide_base_seed(block_hash: str, public_key: str, nonce: int) -> int:
+    """63-bit decode base: lo 32 bits | nonzero hi 31 bits << 32."""
+    d = hashlib.sha256(
+        f"{block_hash}_{public_key}_nonce{nonce}_decode_wide".encode()).digest()
+    lo = int.from_bytes(d[0:4], "big")
+    hi = (int.from_bytes(d[4:8], "big") & 0x7FFFFFFF) or 1
+    return lo | (hi << 32)
+
+
 def decode_base_seeds(
     block_hash: str,
     public_key: str,
     nonces: List[int],
     device: torch.device,
 ) -> torch.Tensor:
-    """Per-nonce base seed (constant for the whole request) -> [B] int64 on device.
-    Computed once; carries no per-step dependency, so the host SHA256 here is fine."""
-    seeds = [_seed_from_string(f"{block_hash}_{public_key}_nonce{n}") for n in nonces]
+    """Per-nonce 63-bit base seed (constant for the whole request) -> [B] int64
+    on device. Computed once; carries no per-step dependency, so the host SHA256
+    here is fine."""
+    seeds = [wide_base_seed(block_hash, public_key, n) for n in nonces]
     return torch.tensor(seeds, dtype=torch.int64, device=device)
+
+
+def generate_decode_prompt(
+    block_hash: str,
+    public_key: str,
+    nonce: int,
+    dim: int,
+    seq_len: int,
+    device: torch.device,
+    dtype: torch.dtype = torch.float16,
+) -> torch.Tensor:
+    """Decode-PoC prompt -> [seq_len, dim].
+
+    Eight 32-bit sub-seeds of one SHA256, each filling one segment, like
+    gpu_random.generate_inputs_concat_murmur, but from a decode-only domain:
+    there sub-seed 0 is the legacy seed, so two nonces whose legacy seeds
+    collide would still share the first eighth of the prompt.
+
+    The full segments are drawn in one batched pass, per segment identical to
+    ``_normal``: eight separate draws cost ~8x the kernel launches of the
+    legacy prompt on the scheduler's critical path (~8 % of decode-PoC
+    throughput on DeepSeek-V4-Flash)."""
+    n = seq_len * dim
+    seg_len = (n + 7) // 8
+    h = hashlib.sha256(
+        f"{block_hash}_{public_key}_nonce{nonce}_decode_prompt".encode()).digest()
+    sub_seeds = [int.from_bytes(h[j:j + 4], "big") for j in range(0, 32, 4)]
+    full, tail = divmod(n, seg_len)
+    flat = _batched_normal_t(pinned_to_device(sub_seeds[:full], torch.int64, device),
+                             seg_len, device).reshape(-1)
+    if tail:
+        flat = torch.cat([flat, _normal(sub_seeds[full], tail, device)])
+    return flat.view(seq_len, dim).to(dtype)
 
 
 def _step_seeds(
@@ -71,7 +116,11 @@ def _step_seeds(
         step_term = int(step) * _MIX_B + salt
     key = ((prev_k.to(torch.int64).view(-1) & 0xFFFFFFFF) * _MIX_A
            + step_term) & 0xFFFFFFFF
-    return _batched_murmur3_32(key.view(-1, 1), base_seeds.view(-1, 1)).view(-1)
+    base = base_seeds.view(-1)
+    seeds = _batched_murmur3_32(key.view(-1, 1), base.view(-1, 1)).view(-1)
+    # A second round folds in the base's high half (wide_base_seed); the fused
+    # embed kernel repeats it.
+    return _batched_murmur3_32(seeds.view(-1, 1), (base >> 32).view(-1, 1)).view(-1)
 
 
 def _batched_normal_t(seeds: torch.Tensor, n: int, device: torch.device) -> torch.Tensor:
@@ -186,11 +235,16 @@ def decode_pseudo_token_ids(base_seeds: torch.Tensor, step: int | torch.Tensor,
         torch.int32).flatten()
 
 
-def route_base_seed(block_hash: str, nonce: int, layer: int) -> str:
+def route_base_seed(block_hash: str, nonce: int, layer: int,
+                    public_key: Optional[str] = None) -> str:
     """STABLE part of the routing seed: (block_hash, nonce, layer) — everything except
     the decode step. sha256'd ONCE per (block_hash,nonce,layer) and cached across all
     decode steps; ``step`` is folded in on-GPU per step (see expert_logits_from_base).
-    This is the efficiency contract: NO per-step string hashing (the K-calc lesson)."""
+    This is the efficiency contract: NO per-step string hashing (the K-calc lesson).
+    ``public_key`` binds a decode-PoC's routes to the participant; prefill-only
+    PoC rows pass None."""
+    if public_key is not None:
+        return f"{block_hash}_{public_key}_n{nonce}_route_layer_{layer}"
     return f"{block_hash}_n{nonce}_route_layer_{layer}"
 
 

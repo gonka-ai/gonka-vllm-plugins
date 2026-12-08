@@ -219,19 +219,23 @@ class PoCRunnerBridge:
                 row_nonces = [0] * n_rows
                 row_steps = [0] * n_rows
                 row_refl_nonces = [None] * n_rows
+                row_route_pks = [None] * n_rows
                 for meta in metadata:
                     pp = meta["poc_params"]
                     stp = meta.get("decode_step", 0)
+                    route_pk = pp.public_key if pp.max_tokens > 0 else None
                     for r in range(meta["start_idx"],
                                    meta["start_idx"] + meta["length"]):
                         if r < n_rows:
                             row_hashes[r] = pp.block_hash
                             row_nonces[r] = pp.nonce
                             row_steps[r] = stp
+                            row_route_pks[r] = route_pk
                             if getattr(pp, "per_nonce_reflection", False):
                                 row_refl_nonces[r] = pp.nonce
                 self.native.set_row_block_hashes(row_hashes, row_refl_nonces)
-                self.native.set_routing(row_hashes, row_nonces, row_steps)
+                self.native.set_routing(row_hashes, row_nonces, row_steps,
+                                        row_route_pks)
             if self.embeds_before_forward and self.native.embed_wrapper is not None:
                 buf = self.runner.inputs_embeds.gpu[:embeds.shape[0]]
                 buf.copy_(self.native.embed_wrapper.inject(buf))
