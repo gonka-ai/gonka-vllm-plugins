@@ -80,15 +80,23 @@ def generate_decode_prompt(
     Eight 32-bit sub-seeds of one SHA256, each filling one segment, like
     gpu_random.generate_inputs_concat_murmur, but from a decode-only domain:
     there sub-seed 0 is the legacy seed, so two nonces whose legacy seeds
-    collide would still share the first eighth of the prompt."""
+    collide would still share the first eighth of the prompt.
+
+    The full segments are drawn in one batched pass, per segment identical to
+    ``_normal``: eight separate draws cost ~8x the kernel launches of the
+    legacy prompt on the scheduler's critical path (~8 % of decode-PoC
+    throughput on DeepSeek-V4-Flash)."""
     n = seq_len * dim
     seg_len = (n + 7) // 8
     h = hashlib.sha256(
         f"{block_hash}_{public_key}_nonce{nonce}_decode_prompt".encode()).digest()
     sub_seeds = [int.from_bytes(h[j:j + 4], "big") for j in range(0, 32, 4)]
-    segments = [_normal(s, min(seg_len, n - k * seg_len), device)
-                for k, s in enumerate(sub_seeds) if k * seg_len < n]
-    return torch.cat(segments)[:n].view(seq_len, dim).to(dtype)
+    full, tail = divmod(n, seg_len)
+    flat = _batched_normal_t(pinned_to_device(sub_seeds[:full], torch.int64, device),
+                             seg_len, device).reshape(-1)
+    if tail:
+        flat = torch.cat([flat, _normal(sub_seeds[full], tail, device)])
+    return flat.view(seq_len, dim).to(dtype)
 
 
 def _step_seeds(

@@ -7,11 +7,14 @@ decode prompt separate such pairs.
 """
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 import torch
 
 from gonka_poc.poc import decode_random as dr
 from gonka_poc.poc.gpu_random import (
+    _normal,
     _seed_from_string,
     generate_inputs_concat_murmur,
 )
@@ -61,6 +64,20 @@ def test_decode_prompt_shares_no_prefix_on_legacy_collision():
     p2 = dr.generate_decode_prompt(BH, PK, n2, dim=64, seq_len=16, device="cpu")
     assert p1.shape == (16, 64)
     assert not torch.equal(p1[:2], p2[:2])
+
+
+@pytest.mark.parametrize("seq_len,dim", [(16, 64), (3, 7), (1, 17)])
+def test_decode_prompt_batched_draw_matches_per_segment_draws(seq_len, dim):
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    n = seq_len * dim
+    seg_len = (n + 7) // 8
+    h = hashlib.sha256(f"{BH}_{PK}_nonce5_decode_prompt".encode()).digest()
+    subs = [int.from_bytes(h[j:j + 4], "big") for j in range(0, 32, 4)]
+    want = torch.cat([_normal(s, min(seg_len, n - k * seg_len), dev)
+                      for k, s in enumerate(subs) if k * seg_len < n])
+    got = dr.generate_decode_prompt(BH, PK, 5, dim=dim, seq_len=seq_len,
+                                    device=dev, dtype=torch.float32)
+    assert torch.equal(got.view(-1), want)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
