@@ -518,7 +518,8 @@ class PoCNativeState:
         So per step there is NO host string-hashing, NO device->host sync, and the
         captured graph (which only READS the buffer) needs no recapture. Rows with
         block_hash None get base 0 (masked out anyway). row_route_pks[i] is the
-        participant key a poc_stronger_rng row binds its routes to, else None."""
+        participant key a decode-PoC row binds its routes to; None for
+        prefill-only PoC rows."""
         if not self._route_base:
             return
         if row_route_pks is None:

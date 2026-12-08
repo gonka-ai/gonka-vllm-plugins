@@ -1,7 +1,6 @@
 """PoC generate queue with bounded nonce cap and result store."""
 import asyncio
 import contextlib
-import dataclasses
 import os
 import time
 import uuid
@@ -116,16 +115,6 @@ async def compute_nonce_artifacts(
             lease=lease,
         )
 
-    rng_kw = {}
-    if poc_stronger_rng:
-        # msgspec drops fields the engine's PoCParams does not declare, so an
-        # older vLLM build would silently mine with the legacy seeds.
-        if "poc_stronger_rng" not in {f.name for f in dataclasses.fields(PoCParams)}:
-            raise RuntimeError(
-                "poc_stronger_rng requested, but this vLLM build's PoCParams "
-                "cannot carry it to the decode scheme")
-        rng_kw["poc_stronger_rng"] = True
-
     async def compute_one(nonce: int) -> Optional[dict]:
         inf_steps = (enforced_k_steps.get(nonce)
                      if enforced_k_steps else None)
@@ -141,7 +130,6 @@ async def compute_nonce_artifacts(
             enforced_k_steps=inf_steps,
             debug=debug,
             per_nonce_reflection=per_nonce_reflection,
-            **rng_kw,
         )
         request_id = f"poc-{uuid.uuid4()}"
         _inflight.add(request_id)

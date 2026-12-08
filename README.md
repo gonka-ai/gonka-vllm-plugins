@@ -151,11 +151,10 @@ Starts a continuous generation round (multi-node, multi-group). Body:
   `--served-model-name` aliases) -- mismatch returns 409.
 * `url` is the callback prefix. Returns `{"status": "OK", "pow_status": {"status": "GENERATING"}}`.
 * `poc_stronger_rng` -- the chain's `poc_stronger_rng_enabled`; prover and
-  validator must send the same value. Prefill draws its inputs from all 256
-  bits of the seed hash. Decode widens its base seed to 63 bits, seeds routing
-  with `public_key` and draws the prompt from its own hash domain; it needs a
-  vLLM build whose `PoCParams` declares the field, otherwise the request is
-  refused.
+  validator must send the same value. It applies to prefill only, which then
+  draws its inputs from all 256 bits of the seed hash. Decode ignores it: its
+  base seed is always 63 bits, routing is seeded with `public_key` and the
+  prompt comes from its own hash domain.
 
 ### `POST /api/v1/pow/generate`
 

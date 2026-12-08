@@ -45,10 +45,7 @@ def pinned_to_device(vals, dtype, device):
 
 
 def wide_base_seed(block_hash: str, public_key: str, nonce: int) -> int:
-    """63-bit decode base: lo 32 bits | nonzero hi 31 bits << 32.
-
-    hi != 0 is what makes _step_seeds take its second round, so a legacy
-    32-bit base (hi == 0) keeps its exact seeds."""
+    """63-bit decode base: lo 32 bits | nonzero hi 31 bits << 32."""
     d = hashlib.sha256(
         f"{block_hash}_{public_key}_nonce{nonce}_decode_wide".encode()).digest()
     lo = int.from_bytes(d[0:4], "big")
@@ -61,20 +58,15 @@ def decode_base_seeds(
     public_key: str,
     nonces: List[int],
     device: torch.device,
-    wide: bool = False,
 ) -> torch.Tensor:
-    """Per-nonce base seed (constant for the whole request) -> [B] int64 on device.
-    Computed once; carries no per-step dependency, so the host SHA256 here is fine.
-    ``wide`` (poc_stronger_rng) gives the 63-bit base of :func:`wide_base_seed`."""
-    if wide:
-        seeds = [wide_base_seed(block_hash, public_key, n) for n in nonces]
-    else:
-        seeds = [_seed_from_string(f"{block_hash}_{public_key}_nonce{n}")
-                 for n in nonces]
+    """Per-nonce 63-bit base seed (constant for the whole request) -> [B] int64
+    on device. Computed once; carries no per-step dependency, so the host SHA256
+    here is fine."""
+    seeds = [wide_base_seed(block_hash, public_key, n) for n in nonces]
     return torch.tensor(seeds, dtype=torch.int64, device=device)
 
 
-def generate_decode_prompt_wide(
+def generate_decode_prompt(
     block_hash: str,
     public_key: str,
     nonce: int,
@@ -83,7 +75,7 @@ def generate_decode_prompt_wide(
     device: torch.device,
     dtype: torch.dtype = torch.float16,
 ) -> torch.Tensor:
-    """Decode prompt under poc_stronger_rng -> [seq_len, dim].
+    """Decode-PoC prompt -> [seq_len, dim].
 
     Eight 32-bit sub-seeds of one SHA256, each filling one segment, like
     gpu_random.generate_inputs_concat_murmur, but from a decode-only domain:
@@ -118,12 +110,9 @@ def _step_seeds(
            + step_term) & 0xFFFFFFFF
     base = base_seeds.view(-1)
     seeds = _batched_murmur3_32(key.view(-1, 1), base.view(-1, 1)).view(-1)
-    # Wide (63-bit) bases fold their high half in with a second round; legacy
-    # bases (hi == 0) keep the one-round seed bit for bit. Selected per row on
-    # device: no host branch, graph-capturable.
-    hi = base >> 32
-    wide = _batched_murmur3_32(seeds.view(-1, 1), hi.view(-1, 1)).view(-1)
-    return torch.where(hi != 0, wide, seeds)
+    # A second round folds in the base's high half (wide_base_seed); the fused
+    # embed kernel repeats it.
+    return _batched_murmur3_32(seeds.view(-1, 1), (base >> 32).view(-1, 1)).view(-1)
 
 
 def _batched_normal_t(seeds: torch.Tensor, n: int, device: torch.device) -> torch.Tensor:
@@ -244,7 +233,8 @@ def route_base_seed(block_hash: str, nonce: int, layer: int,
     the decode step. sha256'd ONCE per (block_hash,nonce,layer) and cached across all
     decode steps; ``step`` is folded in on-GPU per step (see expert_logits_from_base).
     This is the efficiency contract: NO per-step string hashing (the K-calc lesson).
-    ``public_key`` (poc_stronger_rng) binds the routes to the participant."""
+    ``public_key`` binds a decode-PoC's routes to the participant; prefill-only
+    PoC rows pass None."""
     if public_key is not None:
         return f"{block_hash}_{public_key}_n{nonce}_route_layer_{layer}"
     return f"{block_hash}_n{nonce}_route_layer_{layer}"

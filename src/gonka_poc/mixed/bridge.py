@@ -223,8 +223,7 @@ class PoCRunnerBridge:
                 for meta in metadata:
                     pp = meta["poc_params"]
                     stp = meta.get("decode_step", 0)
-                    route_pk = (pp.public_key if mixed_decode.stronger_rng(pp)
-                                else None)
+                    route_pk = pp.public_key if pp.max_tokens > 0 else None
                     for r in range(meta["start_idx"],
                                    meta["start_idx"] + meta["length"]):
                         if r < n_rows:
