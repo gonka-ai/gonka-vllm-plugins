@@ -116,6 +116,10 @@ class PoCRunnerBridge:
         )
         # mixed_decode reads the state off the runner (0.20 contract).
         runner._poc_native = self.native
+        # Off CUDA the wrappers run op by op: route every layer in one pass.
+        self.native.batched_routing = (
+            runner.device.type != "cuda"
+            and len(set(self.native.router_meta)) == 1)
         # The same conditions under which _preprocess embeds the tokens itself:
         # a multimodal model (GLM-5.3 without --language-model-only) or prompt
         # embeds. The token embedding then never runs inside the forward.

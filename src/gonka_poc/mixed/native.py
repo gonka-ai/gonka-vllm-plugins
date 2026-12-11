@@ -265,11 +265,12 @@ class PoCRouterWrapper(nn.Module):
 
     def __init__(self, inner: nn.Module, route_base: torch.Tensor,
                  route_step: torch.Tensor, n_experts: int, top_k: int,
-                 mask: torch.Tensor):
+                 mask: torch.Tensor, index: int = 0):
         super().__init__()
         self.inner = inner
         self.n_experts = n_experts
         self.top_k = top_k
+        self.index = index      # this router's row in PoCNativeState.forced_logits
         self.register_buffer("poc_route_base", route_base, persistent=False)  # [max_tokens] int64
         self.register_buffer("poc_route_step", route_step, persistent=False)  # [max_tokens] int64 (shared)
         self.register_buffer("poc_mask", mask, persistent=False)
@@ -287,7 +288,12 @@ class PoCRouterWrapper(nn.Module):
         out = self._inner_call(*args, **kwargs)
         logits = out[0] if isinstance(out, tuple) else out
         n = logits.shape[0]
-        if self._st.fused and logits.is_contiguous():
+        if self._st.batched_routing:
+            forced = self._st.forced_logits(n)
+            if forced is not None:
+                logits = torch.where(self.poc_mask[:n].unsqueeze(-1),
+                                     forced[self.index].to(logits.dtype), logits)
+        elif self._st.fused and logits.is_contiguous():
             logits = fused.router_override(
                 logits, self.poc_route_base[:n], self.poc_route_step[:n],
                 self.poc_mask[:n], self.n_experts, self.top_k,
@@ -356,6 +362,14 @@ class PoCNativeState:
         self.router_meta: list = []                 # [(n_experts, top_k), ...]
         self._route_base: list = []                 # per-layer [max_tokens] int64 sha256 base (cached)
         self._base_key: tuple | None = None         # (hashes,nonces) the base was built for
+        # Where the wrappers run op by op (no cudagraph, no compiled forward) a
+        # device pays per call, and a router per layer is dozens of calls on a
+        # few rows. batched_routing derives the logits of every router in one
+        # pass per forward (forced_logits) from _route_stack, the bases of the
+        # current rows as [routers, rows].
+        self.batched_routing = False
+        self._route_stack: torch.Tensor | None = None
+        self._forced: torch.Tensor | None = None
         self._last_route_key: tuple | None = None   # skip refresh if (hashes,nonces,steps) unchanged
         # PoC-as-a-sampler, part 1: SYNTH = EMBEDDING. The next decode input is the
         # "embedding" of the sampled sphere_k — synthesized IN-GRAPH in the embedding
@@ -569,6 +583,7 @@ class PoCNativeState:
             idx_t = torch.tensor(row_col, dtype=torch.long, device=self.device)
             for i, base_buf in enumerate(self._route_base):
                 base_buf[:n_rows] = tab_t[i].index_select(0, idx_t)
+            self._route_stack = tab_t.index_select(1, idx_t)
             self._base_key = base_key
         key = (base_key, tuple(row_steps))
         if key == self._last_route_key:                      # nothing changed -> skip
@@ -579,7 +594,27 @@ class PoCNativeState:
         # forward — see pinned_to_device). The Fisher-Yates forced-logit selection
         # runs in-graph in PoCRouterWrapper.forward, reading base+step live.
         self.route_step[:b].copy_(pinned_to_device(row_steps, torch.int64, self.device))
+        self._forced = None
         self._last_route_key = key
+
+    def forced_logits(self, n: int) -> torch.Tensor | None:
+        """The seeded logits of every router for this forward, [routers, n,
+        experts]: expert_logits_from_base over all routers at once, the same
+        values the per-router call gives. Rows past the mapped ones are padding
+        and masked out. None before any row was mapped (no PoC row yet)."""
+        if self._route_stack is None:
+            return None
+        if self._forced is None or self._forced.shape[1] != n:
+            base = self._route_stack
+            routers, rows = base.shape
+            n_experts, top_k = self.router_meta[0]
+            forced = expert_logits_from_base(
+                base.reshape(-1), self.route_step[:rows].repeat(routers),
+                n_experts, top_k, self.device).view(routers, rows, n_experts)
+            if rows < n:
+                forced = torch.nn.functional.pad(forced, (0, 0, 0, n - rows))
+            self._forced = forced[:, :n]
+        return self._forced
 
     def set_mask(self, row_mask: torch.Tensor | None) -> None:
         """Set which rows are PoC this forward (in place). None -> all chat."""
@@ -685,7 +720,8 @@ def attach_native_poc(model: nn.Module, layers: list, embed_owner, max_tokens: i
         state.router_meta.append((n_exp, top_k))
         _gate = moe.gate
         _install_poc_patch(_gate, PoCRouterWrapper(
-            _gate, route_base, state.route_step, n_exp, top_k, state.mask), state)
+            _gate, route_base, state.route_step, n_exp, top_k, state.mask,
+            index=len(state.router_meta) - 1), state)
         # The gate-logit forcing above is the single routing seam, as in
         # 0.20. The selection override is NOT installed: replacing the
         # engine's expert weights with the ladder softmax collapses the
