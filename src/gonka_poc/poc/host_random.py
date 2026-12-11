@@ -9,7 +9,8 @@ device. The reference code is not touched.
 
 The derivations of a decode step are the hot path, and a round trip to the
 host stalls the forward, so those run on the device in ``int32_random`` once
-it has reproduced the reference there.
+it has reproduced the reference there. So do the prefill inputs, a normal per
+value of every token: on the host they take a tenth of a prefill batch.
 
 The coordinate picks read ``torch.topk(sorted=False)``, whose order is the
 device's own. The fleet's order is CUDA's: the k - 1 best by ascending index,
@@ -56,6 +57,9 @@ def exact_integers(device: torch.device) -> bool:
     got = gpu_random._batched_murmur3_32(keys.to(device), seeds.to(device))
     return torch.equal(expected, got.cpu())
 
+
+# Run as they are, on the device, once gpu_random._normal agrees there.
+_INPUTS = ("generate_inputs", "generate_inputs_concat_murmur")
 
 _PICKS = frozenset({
     "random_pick_indices",
@@ -153,6 +157,28 @@ def int32_agrees(device: torch.device) -> bool:
     return bool(exact and close)
 
 
+def normal_agrees(device: torch.device) -> bool:
+    """Whether int32_random.normal on the device returns gpu_random._normal
+    of the CPU to 1e-5."""
+    seed, n = 0x9E3779B1, 8191
+    try:
+        got = int32_random.normal(seed, n, device).cpu()
+    except RuntimeError:
+        return False
+    want = gpu_random._normal(seed, n, torch.device("cpu"))
+    return bool((want - got).abs().max().item() < 1e-5)
+
+
+def _normal_by_device(reference):
+    @functools.wraps(reference)
+    def normal(seed, n, device):
+        if torch.device(device).type == "cpu":
+            return reference(seed, n, device)
+        return int32_random.normal(seed, n, device)
+
+    return normal
+
+
 _installed = False
 
 
@@ -165,14 +191,19 @@ def install_if_needed(device: torch.device) -> bool:
     on_device = {}
     if int32_agrees(device):
         on_device = {fn.__name__: fn for fn in int32_random.ON_DEVICE}
+    inputs_on_device = normal_agrees(device)
     replaced = {}
     for module, names in _DERIVATIONS.items():
         for name in names:
             fn = getattr(module, name)
             if module is decode_random and name in on_device:
                 replaced[fn] = on_device[name]
+            elif module is gpu_random and name in _INPUTS and inputs_on_device:
+                continue
             else:
                 replaced[fn] = _on_host(fn)
+    if inputs_on_device:
+        replaced[gpu_random._normal] = _normal_by_device(gpu_random._normal)
     for module in list(sys.modules.values()):
         if not getattr(module, "__name__", "").startswith("gonka_poc"):
             continue
@@ -182,8 +213,9 @@ def install_if_needed(device: torch.device) -> bool:
             if callable(value) and value in replaced:
                 setattr(module, name, replaced[value])
     _installed = True
+    on_card = len(on_device) + (len(_INPUTS) if inputs_on_device else 0)
     logger.warning(
         "PoC: %s integer arithmetic is not exact: %d seeded derivations run in "
-        "int32 on the device, %d on the host", device.type, len(on_device),
-        len(replaced) - len(on_device))
+        "int32 on the device, %d on the host", device.type, on_card,
+        len(replaced) - len(on_device) - inputs_on_device)
     return True

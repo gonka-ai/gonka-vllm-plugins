@@ -93,6 +93,19 @@ def _batched_normal_t(seeds, n: int, device) -> torch.Tensor:
     return torch.cat([z0, z1], dim=1)[:, :n]
 
 
+def normal(seed: int, n: int, device) -> torch.Tensor:
+    """gpu_random._normal: the n normals of one seed, the prefill inputs."""
+    n_pairs = (n + 1) // 2
+    indices = torch.arange(n_pairs * 2, device=device, dtype=torch.int32)
+    u = _uniform(_murmur(indices, torch.full_like(indices, _signed(seed))))
+    u1 = torch.clamp(u[:n_pairs], min=1e-10)
+    u2 = u[n_pairs:]
+    radius = torch.sqrt(-2.0 * torch.log(u1))
+    z0 = radius * torch.cos(2.0 * math.pi * u2)
+    z1 = radius * torch.sin(2.0 * math.pi * u2)
+    return torch.cat([z0, z1])[:n]
+
+
 def generate_decode_inputs_gpu(base_seeds, prev_k, step, dim: int, device,
                                dtype=torch.float16) -> torch.Tensor:
     seeds = _step_seeds(base_seeds, step, prev_k, reference._SALT_DECODE_EMBED)
