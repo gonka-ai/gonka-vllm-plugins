@@ -54,34 +54,57 @@ def _reflect(x: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tens
     return _reflect_torch(x, v, mask)
 
 
-def _install_poc_patch(module: nn.Module, wrapper: nn.Module, state) -> None:
-    """Class-level forward patch. torch.compile traces the CLASS forward, so
-    instance ``obj.forward = ...`` assignments are ignored inside compiled
-    regions (decode snaps read zeros exactly this way). The class forward
-    dispatches to the instance's wrapper when present; untouched instances of
-    the same class keep original behaviour. The wrapper calls the ORIGINAL
-    class forward, captured once per class. The wrapper runs only while
-    ``state.active`` (see PoCNativeState)."""
+def _install_poc_patch(module: nn.Module, wrapper: nn.Module, state,
+                       method: str = "forward") -> None:
+    """Class-level patch of ``method`` (forward by default). torch.compile
+    traces the CLASS forward, so instance ``obj.forward = ...`` assignments are
+    ignored inside compiled regions (decode snaps read zeros exactly this way).
+    The class method dispatches to the instance's wrapper when present;
+    untouched instances of the same class keep original behaviour. The wrapper
+    calls the ORIGINAL class method, captured once per class. The wrapper runs
+    only while ``state.active`` (see PoCNativeState)."""
     import functools
 
     cls = type(module)
-    if "_poc_orig_forward" not in cls.__dict__:
-        orig = cls.forward
-        cls._poc_orig_forward = orig
+    orig_name = "_poc_orig_" + method
+    if orig_name not in cls.__dict__:
+        setattr(cls, orig_name, getattr(cls, method))
 
-        def _poc_forward(self, *args, **kwargs):
+        def _poc_method(self, *args, **kwargs):
             w = getattr(self, "_poc_wrap", None)
             if w is not None and w._st.active:
                 return w.forward(*args, **kwargs)
-            return cls._poc_orig_forward(self, *args, **kwargs)
+            return getattr(cls, orig_name)(self, *args, **kwargs)
 
-        cls.forward = _poc_forward
+        setattr(cls, method, _poc_method)
     wrapper._st = state
-    wrapper._inner_call = functools.partial(
-        cls.__dict__["_poc_orig_forward"], module)
+    wrapper._inner_call = functools.partial(cls.__dict__[orig_name], module)
     # object.__setattr__: keep the wrapper out of nn.Module submodule
     # registration (wrapper.inner already points back at module — a cycle).
     object.__setattr__(module, "_poc_wrap", wrapper)
+
+
+def _install_no_deferred_moe_finalize(model: nn.Module, state) -> None:
+    """While PoC rows run, every MoE call finalizes. MiniMax-M3 otherwise leaves
+    a small batch's top-k reduction to the next layer's input norm, so the
+    layer output the reflection acts on would not be formed yet. The model and
+    the expert kernels both ask the MoE config's ``should_defer_moe_finalize``."""
+    for m in model.modules():
+        cls = type(getattr(m, "moe_config", None))
+        if not hasattr(cls, "should_defer_moe_finalize"):
+            continue
+        if "_poc_orig_should_defer" not in cls.__dict__:
+            cls._poc_orig_should_defer = cls.should_defer_moe_finalize
+            cls._poc_states = []
+
+            def _should_defer(self, num_tokens, _cls=cls):
+                if any(st.active for st in _cls._poc_states):
+                    return False
+                return _cls._poc_orig_should_defer(self, num_tokens)
+
+            cls.should_defer_moe_finalize = _should_defer
+        if state not in cls._poc_states:
+            cls._poc_states.append(state)
 
 
 class PoCLayerWrapper(nn.Module):
@@ -191,7 +214,9 @@ class PoCEmbeddingWrapper(nn.Module):
 
 
 class PoCSnapWrapper(nn.Module):
-    """Wraps the model's FINAL norm. Runs it, then SNAPS the normed last hidden ->
+    """Wraps the model's FINAL norm (or, where a fused kernel applies that norm
+    without calling it, the decoder stack whose output it is). Runs it, then
+    SNAPS the normed last hidden ->
     sphere_k IN-GRAPH for every row (PoC's 'sampler'), reusing the embed_* seed
     buffers + codebook and writing per-row k/bad/scores/q to the state's snap_*
     buffers. Returns the norm output unchanged so the LM head still runs. The runner
@@ -207,6 +232,8 @@ class PoCSnapWrapper(nn.Module):
     def forward(self, *args, **kwargs):
         out = self._inner_call(*args, **kwargs)
         h = out[0] if isinstance(out, tuple) else out
+        if not isinstance(h, torch.Tensor):
+            return out  # a non-last pipeline stage: no final hidden here
         st = self._st
         n = h.shape[0]
         from gonka_poc.poc.decode_random import random_pick_indices_gpu
@@ -635,10 +662,18 @@ def attach_native_poc(model: nn.Module, layers: list, embed_owner, max_tokens: i
     # Patch forward IN PLACE (never replace the module): 0.25 compiles the model
     # ahead of time and resolves parameters by qualified name, so re-parenting a
     # layer under a wrapper breaks the compiled graph's parameter map.
+    # MiniMax-M3 runs a layer as two calls (input norm, then the rest) and never
+    # calls its forward: there the second call is wrapped. Its FFN output may be
+    # a per-rank partial sum whose all-reduce is fused into the next norm; the
+    # reflection is linear, so reflecting every partial sum reflects the total.
+    layer_method = "forward"
     for i, layer in enumerate(layers):
+        if hasattr(type(layer), "forward_after_input_norm"):
+            layer_method = "forward_after_input_norm"
         _install_poc_patch(
             layer, PoCLayerWrapper(layer, state.table[i], state.row_group, state.mask),
-            state)
+            state, layer_method)
+    _install_no_deferred_moe_finalize(model, state)
     if embed_owner is not None and hasattr(embed_owner, "embed_tokens"):
         # Patch forward IN PLACE, never replace the module: wrapping renames
         # parameters (embed_tokens.weight -> embed_tokens.inner.weight) and
@@ -651,9 +686,17 @@ def attach_native_poc(model: nn.Module, layers: list, embed_owner, max_tokens: i
         _install_poc_patch(_emb, _wrap, state)
         state.embed_wrapper = _wrap
     # SNAP = SAMPLING: patch the final norm in place, same reason as above.
-    if embed_owner is not None and hasattr(embed_owner, "norm"):
+    # MiniMax-M3 under TP applies its final norm inside a fused all-reduce kernel
+    # that reads norm.weight and never calls the norm; there the snap wraps the
+    # decoder stack, whose output is that norm's output.
+    snap_at = None
+    if embed_owner is not None and hasattr(embed_owner, "fuse_final_norm_allreduce"):
+        _install_poc_patch(embed_owner, PoCSnapWrapper(embed_owner, state), state)
+        snap_at = "decoder output"
+    elif embed_owner is not None and hasattr(embed_owner, "norm"):
         _nrm = embed_owner.norm
         _install_poc_patch(_nrm, PoCSnapWrapper(_nrm, state), state)
+        snap_at = "final norm"
     # Seeded-routing is MANDATORY for MoE — part of the PoC algorithm, not a toggle.
     # Natural MoE top-k reads the noise-prone hidden, so cross-HW/backend drift flips
     # the k-th expert and inflates the honest floor; seeding the experts from
@@ -705,10 +748,9 @@ def attach_native_poc(model: nn.Module, layers: list, embed_owner, max_tokens: i
         logger.info("PoC hash-MoE gates left natural: %d (selection by seeded "
                     "pseudo token ids, weights from natural logits)", skipped_hash)
     logger.info(
-        "PoC native attach: %d layers, embed=%s, snap=%s, %d MoE routers "
-        "seeded%s", len(layers), embed_owner is not None,
-        embed_owner is not None and hasattr(embed_owner, "norm"),
-        len(state.router_meta),
+        "PoC native attach: %d layers (%s), embed=%s, snap=%s, %d MoE routers "
+        "seeded%s", len(layers), layer_method, embed_owner is not None,
+        snap_at, len(state.router_meta),
         (" (n_exp=%d top_k=%d)" % state.router_meta[0])
         if state.router_meta else "")
     return state
