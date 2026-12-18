@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gonka-video"
+version = "0.1.0"
+description = "Video node for Gonka: inference with a latent commitment, one-step validation, PoC"
+requires-python = ">=3.10"
+dependencies = ["numpy", "torch", "imageio", "imageio-ffmpeg", "httpx", "fastapi"]
+
+[tool.setuptools]
+packages = ["videoval", "gonka_video"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
