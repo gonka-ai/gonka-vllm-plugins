@@ -120,9 +120,10 @@ class PoCRunnerBridge:
         from vllm.distributed import get_pp_group
         self.embeds_before_forward = get_pp_group().is_first_rank and (
             (runner.supports_mm_inputs and not runner.model_config.is_encoder_decoder)
-            or bool(getattr(runner, "enable_prompt_embeds", False)))
+            or runner.model_config.enable_prompt_embeds)
+        # V1 keeps the flag on its dispatcher, V2 on the runner.
         self.gated = bool(getattr(
-            getattr(runner, "cudagraph_dispatcher", None), "poc_graphs", False))
+            getattr(runner, "cudagraph_dispatcher", runner), "poc_graphs", False))
         # Without torch.compile each wrapper op is its own kernel; fuse them.
         # A compiled forward gets its fusion from Inductor.
         if self.gated and fused.enabled():
@@ -237,6 +238,11 @@ class PoCRunnerBridge:
                 self.native.set_routing(row_hashes, row_nonces, row_steps,
                                         row_route_pks)
             if self.embeds_before_forward and self.native.embed_wrapper is not None:
+                if not hasattr(self.runner, "inputs_embeds"):
+                    raise RuntimeError(
+                        "PoC: the V2 runner builds this model's input embeddings "
+                        "outside the forward, where the PoC rows cannot be "
+                        "injected; set VLLM_USE_V2_MODEL_RUNNER=0")
                 buf = self.runner.inputs_embeds.gpu[:embeds.shape[0]]
                 buf.copy_(self.native.embed_wrapper.inject(buf))
 
@@ -268,6 +274,13 @@ class PoCRunnerBridge:
     # ------------------------------------------------------ sampling exclusion
     def mixed_active(self) -> bool:
         return self._step is not None
+
+    def poc_row_indices(self, req_ids: list) -> list[int]:
+        """Batch rows of this step that are PoC rows (V2 runner)."""
+        if self._step is None:
+            return []
+        poc_ids = self._step["poc_req_ids"]
+        return [i for i, rid in enumerate(req_ids) if rid in poc_ids]
 
     def _chat_rows(self) -> list[int]:
         rows = self._step.get("chat_rows")
