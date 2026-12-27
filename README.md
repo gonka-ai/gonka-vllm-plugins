@@ -215,7 +215,9 @@ The two generation paths deliver callbacks differently:
   `{url}/generated` on a `POC_CALLBACK_INTERVAL_SEC` cadence (default 5s).
   Each body carries the public_key, block_hash, block_height, node_id, a
   list of `{nonce, vector_b64}` artifacts, and an `encoding` descriptor
-  (`k_dim`-dimensional FP16 little-endian).
+  (`k_dim`-dimensional FP16 little-endian). A batch that fails is halved
+  before the retry, and the backlog follows in several POSTs, so one nonce
+  can arrive twice when a POST timed out after it was received.
 * **Queued path (`generate` with `wait=false`)** -- ONE POST at job
   completion, not on a cadence:
   * no `validation` attached -> POST to `{url}/generated` with
