@@ -131,6 +131,9 @@ class PoCLayerWrapper(nn.Module):
         # row hc_mult times). Broadcast the per-row vector and mask over whatever
         # dimensions sit there; the reflection always runs along the hidden dim.
         n = x.shape[0]
+        h = self.poc_table.shape[-1]
+        if x.dim() == 2 and x.shape[1] != h:  # hyper-connection streams, flat
+            return self._apply(x.reshape(n, -1, h)).reshape(x.shape)
         if self._st.fused and x.is_contiguous():
             return fused.reflect_rows(x, self.poc_table, self.poc_row_group[:n],
                                       self.poc_mask[:n])
@@ -144,8 +147,12 @@ class PoCLayerWrapper(nn.Module):
         if not isinstance(out, tuple):
             return self._apply(out)
         rest = list(out[1:])
-        if rest and rest[0] is not None:  # residual
-            rest[0] = self._apply(rest[0])
+        r = rest[0] if rest else None
+        if hasattr(r, "routed"):  # pending gated MoE output (Qwen4)
+            rest[0] = type(r)(self._apply(r.routed), self._apply(r.shared),
+                              r.shared_gate)
+        elif r is not None:  # residual
+            rest[0] = self._apply(r)
         return (self._apply(out[0]), *rest)
 
 
