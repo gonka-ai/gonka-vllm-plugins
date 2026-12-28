@@ -67,6 +67,7 @@ _DISPATCH: Mapping[Tuple[int, int], str] = {
     (0, 28): "gonka_poc._compat.v0_28",
     (0, 30): "gonka_poc._compat.v0_30",
     (0, 33): "gonka_poc._compat.v0_33",
+    (0, 36): "gonka_poc._compat.v0_36",
 }
 
 
