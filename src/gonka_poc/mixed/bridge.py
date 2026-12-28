@@ -187,7 +187,8 @@ class PoCRunnerBridge:
 
     def pre_forward(self, scheduler_output: "SchedulerOutput",
                     positions: torch.Tensor, num_total_tokens: int,
-                    batch_view: tuple | None = None) -> None:
+                    batch_view: tuple | None = None,
+                    inputs_embeds: torch.Tensor | None = None) -> None:
         if self._step is None:
             if self.native is not None:
                 self.native.set_mask(None)
@@ -238,12 +239,14 @@ class PoCRunnerBridge:
                 self.native.set_routing(row_hashes, row_nonces, row_steps,
                                         row_route_pks)
             if self.embeds_before_forward and self.native.embed_wrapper is not None:
-                if not hasattr(self.runner, "inputs_embeds"):
+                if inputs_embeds is None and hasattr(self.runner, "inputs_embeds"):
+                    inputs_embeds = self.runner.inputs_embeds.gpu
+                if inputs_embeds is None:
                     raise RuntimeError(
                         "PoC: the V2 runner builds this model's input embeddings "
                         "outside the forward, where the PoC rows cannot be "
                         "injected; set VLLM_USE_V2_MODEL_RUNNER=0")
-                buf = self.runner.inputs_embeds.gpu[:embeds.shape[0]]
+                buf = inputs_embeds[:embeds.shape[0]]
                 buf.copy_(self.native.embed_wrapper.inject(buf))
 
     def _batch_view(self) -> tuple:

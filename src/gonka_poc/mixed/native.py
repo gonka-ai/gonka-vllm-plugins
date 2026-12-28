@@ -697,7 +697,9 @@ def attach_native_poc(model: nn.Module, layers: list, embed_owner, max_tokens: i
     # that reads norm.weight and never calls the norm; there the snap wraps the
     # decoder stack, whose output is that norm's output.
     snap_at = None
-    if embed_owner is not None and hasattr(embed_owner, "fuse_final_norm_allreduce"):
+    if embed_owner is not None and (
+            hasattr(embed_owner, "fuse_final_norm_allreduce")
+            or hasattr(embed_owner, "hyper_connection_mixer")):  # Qwen4: no final norm
         _install_poc_patch(embed_owner, PoCSnapWrapper(embed_owner, state), state)
         snap_at = "decoder output"
     elif embed_owner is not None and hasattr(embed_owner, "norm"):

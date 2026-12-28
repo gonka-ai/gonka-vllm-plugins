@@ -99,3 +99,17 @@ def test_v2_multimodal_model_loads_and_refuses_poc_rows(monkeypatch):
 def test_v2_prompt_embeds_model_loads_and_refuses_poc_rows(monkeypatch):
     bridge = _loaded_bridge(monkeypatch, enable_prompt_embeds=True, poc_graphs=True)
     _assert_chat_passes_and_poc_is_refused(monkeypatch, bridge)
+
+
+def test_v2_injects_poc_rows_into_passed_inputs_embeds(monkeypatch):
+    bridge = _loaded_bridge(monkeypatch, supports_mm_inputs=True, poc_graphs=True)
+    bridge.native.embed_wrapper = SimpleNamespace(inject=lambda buf: buf + 1)
+    monkeypatch.setattr(
+        bridge_mod.mixed_decode, "setup_decode_poc", lambda runner, reqs: True)
+    monkeypatch.setattr(
+        bridge_mod.mixed_decode, "build_unified_mixed_batch_inputs",
+        lambda *a, **k: (torch.zeros(2, 4), None, torch.ones(2), None))
+    assert bridge.pre_step(_step(new=[_new("p", nonce=7)])) is True
+    buf = torch.zeros(3, 4)
+    bridge.pre_forward(None, None, 2, batch_view=(1, ["p"]), inputs_embeds=buf)
+    assert buf[:2].eq(1).all() and buf[2].eq(0).all()
