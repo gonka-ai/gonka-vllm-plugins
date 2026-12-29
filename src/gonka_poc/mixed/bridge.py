@@ -144,7 +144,9 @@ class PoCRunnerBridge:
                 self._reqs[r.req_id] = _PoCRequestView(
                     r.req_id, r.poc_params, r.num_computed_tokens)
         for rid in scheduler_output.finished_req_ids:
-            self._reqs.pop(rid, None)
+            if self._reqs.pop(rid, None) is not None:
+                # extract() frees a row when it emits; an aborted row never does.
+                mixed_decode.get_decode_manager(self.runner).free(rid)
         if not self._reqs:
             self._step = None
             return self.set_active(False)
