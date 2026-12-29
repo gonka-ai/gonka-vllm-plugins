@@ -164,6 +164,7 @@ async def compute_nonce_artifacts(
                         "chain is NOT work — it must not be scored.",
                         nonce, got, max_tokens + 1,
                         " (EMPTY)" if got == 0 else "")
+                    return None
                 if artifact["n_nan_steps"]:
                     # a non-finite step is a compute fault: no -1 on the wire, no vote
                     logger.warning("PoC nonce %s: %d non-finite step(s) — artifact dropped",
