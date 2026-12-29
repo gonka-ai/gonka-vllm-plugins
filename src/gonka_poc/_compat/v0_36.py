@@ -29,14 +29,16 @@ async def abort_all_requests(engine_client: Any) -> int:
                        "in-flight requests keep running",
                        type(engine_client).__name__)
         return 0
-    aborted = 0
-    for rid in list(states):
-        try:
-            await engine_client.abort(rid, internal=True)
-            aborted += 1
-        except Exception as exc:  # noqa: BLE001 -- best effort, never raise
-            logger.warning("abort_all_requests: abort(%s) failed: %s", rid, exc)
-    return aborted
+    request_ids = list(states)
+    if not request_ids:
+        return 0
+    try:
+        await engine_client.abort(request_ids, internal=True)
+    except Exception as exc:  # noqa: BLE001 -- best effort, never raise
+        logger.warning("abort_all_requests: abort(%d ids) failed: %s",
+                       len(request_ids), exc)
+        return 0
+    return len(request_ids)
 
 
 __all__ = ["abort_all_requests"]
