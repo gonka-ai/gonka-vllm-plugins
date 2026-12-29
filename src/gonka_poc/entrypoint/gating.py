@@ -7,8 +7,7 @@ Modeled on ``vllm/entrypoints/serve/elastic_ep/middleware.py:ScalingMiddleware``
 In-flight aborts: a Starlette middleware cannot directly cancel a
 ``StreamingResponse`` that has already begun yielding bytes. The companion
 shutdown path is the ``compat.abort_all_requests(engine_client)`` calls
-issued from ``gonka_poc.poc.routes`` (init_generate; per-chunk legacy
-re-drain) and ``gonka_poc.poc.reservation`` before GPU work starts. The
+issued from ``gonka_poc.poc.routes`` (init_generate) before a round starts. The
 middleware is purely a "don't accept new work" gate.
 """
 from __future__ import annotations

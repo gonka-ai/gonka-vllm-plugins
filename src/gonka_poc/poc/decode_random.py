@@ -1,10 +1,7 @@
 """Decode-scheme RNG: everything the sphere_k trajectory needs.
 
-Split out of ``gpu_random`` on purpose. That module carries the PREFILL
-derivation the deployed fleet validates, and it is kept byte-identical to
-v0.1.x -- so the decode scheme may not add a parameter, a branch or an
-allocation to it. Shared primitives are imported, never copied: both schemes
-must hash and draw through the exact same code.
+CONSENSUS-CRITICAL, like ``gpu_random``: a changed derivation changes every
+trajectory.
 """
 import hashlib
 import logging
@@ -77,10 +74,7 @@ def generate_decode_prompt(
 ) -> torch.Tensor:
     """Decode-PoC prompt -> [seq_len, dim].
 
-    Eight 32-bit sub-seeds of one SHA256, each filling one segment, like
-    gpu_random.generate_inputs_concat_murmur, but from a decode-only domain:
-    there sub-seed 0 is the legacy seed, so two nonces whose legacy seeds
-    collide would still share the first eighth of the prompt.
+    Eight 32-bit sub-seeds of one SHA256, each filling one segment.
 
     The full segments are drawn in one batched pass, per segment identical to
     ``_normal``: eight separate draws cost ~8x the kernel launches of the
@@ -124,7 +118,7 @@ def _step_seeds(
 
 
 def _batched_normal_t(seeds: torch.Tensor, n: int, device: torch.device) -> torch.Tensor:
-    """Like _batched_normal but `seeds` is already an int64 tensor [B] (no host
+    """Batched normal draws; `seeds` is already an int64 tensor [B] (no host
     list). Returns [B, n] standard normals, fully on device."""
     batch_size = seeds.shape[0]
     n_pairs = (n + 1) // 2
@@ -236,16 +230,13 @@ def decode_pseudo_token_ids(base_seeds: torch.Tensor, step: int | torch.Tensor,
 
 
 def route_base_seed(block_hash: str, nonce: int, layer: int,
-                    public_key: Optional[str] = None) -> str:
+                    public_key: str) -> str:
     """STABLE part of the routing seed: (block_hash, nonce, layer) — everything except
     the decode step. sha256'd ONCE per (block_hash,nonce,layer) and cached across all
     decode steps; ``step`` is folded in on-GPU per step (see expert_logits_from_base).
     This is the efficiency contract: NO per-step string hashing (the K-calc lesson).
-    ``public_key`` binds a decode-PoC's routes to the participant; prefill-only
-    PoC rows pass None."""
-    if public_key is not None:
-        return f"{block_hash}_{public_key}_n{nonce}_route_layer_{layer}"
-    return f"{block_hash}_n{nonce}_route_layer_{layer}"
+    ``public_key`` binds the routes to the participant."""
+    return f"{block_hash}_{public_key}_n{nonce}_route_layer_{layer}"
 
 
 def expert_logits_from_base(base_ints: torch.Tensor, steps: torch.Tensor,
@@ -270,11 +261,8 @@ def random_pick_indices_decode(
     prev_point_ids: Optional[List[int]] = None,
     step: int = 0,
 ) -> torch.Tensor:
-    """Decode-scheme counterpart of :func:`gpu_random.random_pick_indices`.
-
-    Same derivation, plus the decode salt: the step, and the previous sphere
-    index once the chain has one. Kept HERE, not as a flag on the prefill
-    function, so the prefill scheme's file stays byte-identical to v0.1.x.
+    """Pick k dimensions per nonce, seeded by the step and, once the chain has
+    one, by the previous sphere index.
     """
     if k <= 0 or k > dim:
         raise ValueError(f"k must be in [1, dim], got k={k}, dim={dim}")

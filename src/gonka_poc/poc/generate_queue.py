@@ -1,6 +1,5 @@
 """PoC generate queue with bounded nonce cap and result store."""
 import asyncio
-import contextlib
 import os
 import time
 import uuid
@@ -10,9 +9,8 @@ from typing import Any, Callable, Dict, List, Optional
 import logging
 from gonka_poc.poc.validation import run_validation
 from gonka_poc.poc.callbacks import get_callback_queue, clear_callback_queue
-from gonka_poc.poc.data import DEFAULT_DIST_THRESHOLD, DEFAULT_P_MISMATCH, DEFAULT_FRAUD_THRESHOLD
+from gonka_poc.poc.data import DEFAULT_MARGIN_TAU, DEFAULT_P_MISMATCH, DEFAULT_FRAUD_THRESHOLD
 from gonka_poc.poc.poc_params import PoCParams
-from gonka_poc.poc.reservation import poc_reservation
 
 logger = logging.getLogger(__name__)
 
@@ -78,43 +76,20 @@ async def compute_nonce_artifacts(
     block_height: int,
     seq_len: int,
     k_dim: int,
-    poc_decode: bool = False,
-    max_tokens: int = 0,
+    max_tokens: int,
     enforced_k_steps: Optional[Dict[int, List[int]]] = None,
     debug: bool = False,
     per_nonce_reflection: bool = False,
-    poc_stronger_rng: bool = False,
-    lease: Optional[dict] = None,
 ) -> List[dict]:
     """Compute PoC artifacts for a set of nonces.
 
-    Both schemes are live in one process; ``params.scheme`` picks per request:
-
-    * "prefill" — the v0.1.x scheme over ``collective_rpc``. It never sets the
-      in-model PoC mask, so the wrappers stay at their identity branch and the
-      artifacts are bit-identical to the shipped MLNode image. This is what
-      the deployed fleet validates, so it is the default a chain gets when it
-      sends nothing new.
-    * "decode" — one PoC request per nonce through
-      ``engine_client.generate(poc_params=...)``: the scheduler mixes them
-      with live chat and the decode chain produces a sphere_k trajectory.
+    One PoC request per nonce through ``engine_client.generate(poc_params=...)``:
+    the scheduler mixes them with live chat and the decode chain produces a
+    sphere_k trajectory.
 
     This is the single source of truth for PoC artifact computation; both the
     /generate endpoint and the queue worker call it.
     """
-    if not poc_decode:
-        from gonka_poc.poc.prefill_path import compute_prefill_artifacts
-        return await compute_prefill_artifacts(
-            engine_client,
-            nonces=nonces,
-            block_hash=block_hash,
-            public_key=public_key,
-            seq_len=seq_len,
-            k_dim=k_dim,
-            poc_stronger_rng=poc_stronger_rng,
-            lease=lease,
-        )
-
     async def compute_one(nonce: int) -> Optional[dict]:
         inf_steps = (enforced_k_steps.get(nonce)
                      if enforced_k_steps else None)
@@ -125,7 +100,7 @@ async def compute_nonce_artifacts(
             nonce=nonce,
             seq_len=seq_len,
             k_dim=k_dim,
-            poc_decode=poc_decode,
+            poc_decode=True,
             max_tokens=max_tokens,
             enforced_k_steps=inf_steps,
             debug=debug,
@@ -134,7 +109,7 @@ async def compute_nonce_artifacts(
         request_id = f"poc-{uuid.uuid4()}"
         _inflight.add(request_id)
         # PoC emits its artifact ONCE (emit-once): a single finished output
-        # carrying the full trajectory (decode) or vector (prefill).
+        # carrying the full trajectory.
         try:
             async for output in engine_client.generate(
                 prompt=None,
@@ -182,19 +157,18 @@ async def compute_nonce_artifacts(
                 # among full ones, which a benchmark counts as work.
                 # Only a length check catches it, and it costs one len() on data
                 # already in hand — nothing on the happy path.
-                if poc_decode and max_tokens:
-                    got = len(artifact["k_points_steps"])
-                    if got < max_tokens + 1:
-                        logger.warning(
-                            "PoC nonce %s: trajectory %d of %d steps%s. A short "
-                            "chain is NOT work — it must not be scored.",
-                            nonce, got, max_tokens + 1,
-                            " (EMPTY)" if got == 0 else "")
-                    if artifact["n_nan_steps"]:
-                        # a non-finite step is a compute fault: no -1 on the wire, no vote
-                        logger.warning("PoC nonce %s: %d non-finite step(s) — artifact dropped",
-                                       nonce, artifact["n_nan_steps"])
-                        return None
+                got = len(artifact["k_points_steps"])
+                if got < max_tokens + 1:
+                    logger.warning(
+                        "PoC nonce %s: trajectory %d of %d steps%s. A short "
+                        "chain is NOT work — it must not be scored.",
+                        nonce, got, max_tokens + 1,
+                        " (EMPTY)" if got == 0 else "")
+                if artifact["n_nan_steps"]:
+                    # a non-finite step is a compute fault: no -1 on the wire, no vote
+                    logger.warning("PoC nonce %s: %d non-finite step(s) — artifact dropped",
+                                   nonce, artifact["n_nan_steps"])
+                    return None
                 return artifact
         except Exception as e:
             logger.error("Error computing nonce %s: %r", nonce, e, exc_info=True)
@@ -210,8 +184,8 @@ async def compute_nonce_artifacts(
     # Batch-level summary. Per-nonce warnings would flood the log in a 500-nonce round;
     # this line states the shortfall once, in the terms an operator acts on.
     dropped = len(nonces) - len(out)
-    short = sum(1 for r in out if poc_decode and max_tokens
-                and len(r.get("k_points_steps") or []) < max_tokens + 1)
+    short = sum(1 for r in out
+                if len(r.get("k_points_steps") or []) < max_tokens + 1)
     if dropped or short:
         logger.warning(
             "PoC batch of %d: %d nonces produced no artifact, %d returned a "
@@ -220,8 +194,6 @@ async def compute_nonce_artifacts(
             len(nonces), dropped, short, len(nonces) - dropped - short, len(nonces))
     return out
 
-POC_GENERATE_CHUNK_TIMEOUT_SEC = float(os.environ.get("POC_GENERATE_CHUNK_TIMEOUT_SEC", "60"))
-POC_CHAT_BUSY_BACKOFF_SEC = 0.05
 POC_GENERATE_RESULT_TTL_SEC = float(os.environ.get("POC_GENERATE_RESULT_TTL_SEC", "300"))
 POC_MAX_QUEUED_NONCES = int(os.environ.get("POC_MAX_QUEUED_NONCES", "100000"))
 
@@ -241,18 +213,16 @@ class GenerateJob:
     seq_len: int
     k_dim: int
     batch_size: int
-    poc_stronger_rng: bool = False
-    poc_decode: bool = False
-    max_tokens: int = 0
+    max_tokens: int
     enforced_k_steps: Optional[Dict[int, List[int]]] = None
     debug: bool = False
     per_nonce_reflection: bool = False
-    validation_artifacts: Optional[Dict[int, str]] = None
+    validate: bool = False  # compare with enforced_k_steps and run the fraud test
     # nonce -> reference sph_values_steps (debug or poc_vector_artifacts refs):
     # enables the continuous vector_score on the queued path, same as the
     # inline wait=true path.
     ref_vectors: Optional[Dict[int, List[str]]] = None
-    stat_test_dist_threshold: float = DEFAULT_DIST_THRESHOLD
+    stat_test_dist_threshold: float = DEFAULT_MARGIN_TAU
     stat_test_p_mismatch: float = DEFAULT_P_MISMATCH
     stat_test_fraud_threshold: float = DEFAULT_FRAUD_THRESHOLD
     callback_url: Optional[str] = None
@@ -436,50 +406,42 @@ class GenerateQueue:
         start_time = time.time()
         computed_artifacts = []
 
-        # One lease per job, reused across chunks -- see poc_reservation.
-        # Decode stays outside it: it shares the scheduler with live chat.
-        async with contextlib.AsyncExitStack() as _stack:
-            lease = None if job.poc_decode else await _stack.enter_async_context(
-                poc_reservation(job.engine_client, step, job.seq_len))
-            for i in range(0, total_nonces, step):
-                chunk = job.nonces[i:i + step]
-                chunk_idx = i // step
+        for i in range(0, total_nonces, step):
+            chunk = job.nonces[i:i + step]
+            chunk_idx = i // step
 
-                if self._stop_event.is_set():
-                    raise RuntimeError("Job cancelled")
+            if self._stop_event.is_set():
+                raise RuntimeError("Job cancelled")
 
-                chunk_inference_steps = None
-                if job.enforced_k_steps:
-                    chunk_inference_steps = {
-                        n: job.enforced_k_steps[n]
-                        for n in chunk if n in job.enforced_k_steps
-                    }
+            chunk_inference_steps = None
+            if job.enforced_k_steps:
+                chunk_inference_steps = {
+                    n: job.enforced_k_steps[n]
+                    for n in chunk if n in job.enforced_k_steps
+                }
 
-                try:
-                    artifacts = await compute_nonce_artifacts(
-                        job.engine_client, chunk,
-                        job.block_hash, job.public_key, job.block_height,
-                        job.seq_len, job.k_dim,
-                        poc_decode=job.poc_decode,
-                        max_tokens=job.max_tokens,
-                        enforced_k_steps=chunk_inference_steps,
-                        debug=job.debug,
-                        per_nonce_reflection=job.per_nonce_reflection,
-                        poc_stronger_rng=job.poc_stronger_rng,
-                        lease=lease,
-                    )
-                except asyncio.CancelledError:
-                    logger.info(f"PoC queue job {job.request_id[:8]}: cancelled")
-                    raise RuntimeError("Job cancelled")
+            try:
+                artifacts = await compute_nonce_artifacts(
+                    job.engine_client, chunk,
+                    job.block_hash, job.public_key, job.block_height,
+                    job.seq_len, job.k_dim,
+                    max_tokens=job.max_tokens,
+                    enforced_k_steps=chunk_inference_steps,
+                    debug=job.debug,
+                    per_nonce_reflection=job.per_nonce_reflection,
+                )
+            except asyncio.CancelledError:
+                logger.info(f"PoC queue job {job.request_id[:8]}: cancelled")
+                raise RuntimeError("Job cancelled")
 
-                computed_artifacts.extend(artifacts)
-                logger.debug(f"PoC queue job {job.request_id[:8]}: chunk {chunk_idx+1}/{n_chunks} done ({len(chunk)} nonces)")
+            computed_artifacts.extend(artifacts)
+            logger.debug(f"PoC queue job {job.request_id[:8]}: chunk {chunk_idx+1}/{n_chunks} done ({len(chunk)} nonces)")
 
         elapsed = time.time() - start_time
         rate = total_nonces / elapsed if elapsed > 0 else 0
         logger.info(f"PoC queue job {job.request_id[:8]} completed: {total_nonces} nonces in {elapsed:.2f}s ({rate:.0f}/s)")
         
-        if job.validation_artifacts is None:
+        if not job.validate:
             return {
                 "status": "completed",
                 "request_id": job.request_id,
@@ -491,14 +453,10 @@ class GenerateQueue:
         
         validation_result = run_validation(
             computed_artifacts=computed_artifacts,
-            validation_map=job.validation_artifacts,
-            n_total=len(computed_artifacts),
             requested_nonces=job.nonces,
             dist_threshold=job.stat_test_dist_threshold,
             p_mismatch=job.stat_test_p_mismatch,
             fraud_threshold=job.stat_test_fraud_threshold,
-            k_dim=job.k_dim,
-            use_trajectory=job.max_tokens > 0,
             ref_vectors=job.ref_vectors,
         )
         
@@ -519,7 +477,7 @@ class GenerateQueue:
             logger.warning(f"Callback queue not initialized, skipping callback for {job.request_id}")
             return
 
-        if job.validation_artifacts is None:
+        if not job.validate:
             payload = {
                 "request_id": job.request_id,
                 "block_hash": job.block_hash,

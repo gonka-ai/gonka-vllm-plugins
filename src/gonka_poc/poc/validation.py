@@ -1,12 +1,12 @@
 """PoC artifact validation logic."""
 import os
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import numpy as np
 
 from vllm.logger import init_logger
 
-from .data import decode_vector, fraud_test, DEFAULT_DIST_THRESHOLD, DEFAULT_P_MISMATCH, DEFAULT_FRAUD_THRESHOLD
+from .data import decode_vector, fraud_test, DEFAULT_MARGIN_TAU, DEFAULT_P_MISMATCH, DEFAULT_FRAUD_THRESHOLD
 
 logger = init_logger(__name__)
 
@@ -32,8 +32,8 @@ def score_vector_channel(
     overlap). The k-id chain and the k-based verdict are untouched — this is
     evidence, scored by ONE validator.
 
-    Scores decode steps only (index 0 = prefill, which has its own legacy
-    vector_b64 path); non-finite slices are skipped like the NaN guard.
+    Scores decode steps only (index 0 is the prompt step); non-finite slices are
+    skipped like the NaN guard.
     Returns None when no (computed, reference) vector pair exists, so callers
     attach it as optional evidence.
 
@@ -98,122 +98,59 @@ def score_vector_channel(
     }
 
 
-def validate_artifacts(
-    computed_artifacts: List[Dict],
-    validation_map: Dict[int, str],
-    dist_threshold: float = DEFAULT_DIST_THRESHOLD,
-    k_dim: int = 12,
-) -> Tuple[int, List[int]]:
-    """Compare computed artifacts against validation artifacts.
-
-    Args:
-        computed_artifacts: List of {"nonce": int, "vector_b64": str}
-        validation_map: Dict mapping nonce -> vector_b64
-        dist_threshold: L2 distance threshold for mismatch
-        k_dim: Expected vector dimension
-
-    Returns:
-        (n_mismatch, mismatch_nonces)
-    """
-    n_mismatch = 0
-    mismatch_nonces = []
-
-    for artifact in computed_artifacts:
-        nonce = artifact["nonce"]
-        received_b64 = validation_map.get(nonce)
-        if not received_b64:
-            continue
-
-        computed_vec = decode_vector(artifact["vector_b64"])
-        received_vec = decode_vector(received_b64)
-
-        if received_vec.shape != (k_dim,):
-            n_mismatch += 1
-            mismatch_nonces.append(nonce)
-            continue
-
-        if not np.all(np.isfinite(received_vec)):
-            n_mismatch += 1
-            mismatch_nonces.append(nonce)
-            continue
-
-        distance = float(np.linalg.norm(computed_vec - received_vec))
-
-        if distance > dist_threshold:
-            n_mismatch += 1
-            mismatch_nonces.append(nonce)
-    
-    return n_mismatch, mismatch_nonces
-
-
 def run_validation(
     computed_artifacts: List[Dict],
-    validation_map: Dict[int, str],
-    n_total: int,
-    dist_threshold: float = DEFAULT_DIST_THRESHOLD,
+    dist_threshold: float = DEFAULT_MARGIN_TAU,
     p_mismatch: float = DEFAULT_P_MISMATCH,
     fraud_threshold: float = DEFAULT_FRAUD_THRESHOLD,
-    k_dim: int = 12,
-    use_trajectory: bool = False,
     ref_vectors: Optional[Dict[int, List[str]]] = None,
     requested_nonces: Optional[List[int]] = None,
 ) -> Dict:
-    """Run full validation with fraud test. Same response shape for both flows.
+    """Score teacher-forced artifacts and run the fraud test.
 
-    - prefill (use_trajectory=False): vector-L2 per nonce + binomial fraud_test
-      (uses p_mismatch + fraud_threshold). Unchanged.
-    - decode (use_trajectory=True, max_tokens>0): a nonce mismatches when the
-      validator disagreed with the reference on some step with a claimed-cell
-      margin above dist_threshold (tau); then the same binomial fraud_test over nonces.
+    One nonce is one trial. Its distance is the largest claimed margin
+    (sphere.claimed_margin) among the steps where the validator disagreed with
+    the reference (0.0 when it agreed everywhere); dist_threshold (tau) is the
+    margin below which a disagreement is boundary jitter rather than a different
+    computation. A binomial test then runs over the nonces.
+
     - requested_nonces (optional): nonces without an artifact (the runner drops a
       non-finite one) leave the sample: ``excluded_nonces``, n_total = scored count.
-    - ref_vectors (optional, decode): prover-side sph_values_steps per nonce.
+    - ref_vectors (optional): prover-side sph_values_steps per nonce.
       When both sides carry pre-snap slices, the continuous vector-channel score
       (score_vector_channel) is attached as ``vector_score`` EVIDENCE — the
       verdict stays k-based so the two channels can be A/B'd on the same run.
     """
     per_nonce: List[Dict] = []   # per-nonce evidence
     excluded: List[int] = []
+    n_total = len(computed_artifacts)
     if requested_nonces is not None:
         have = {a["nonce"] for a in computed_artifacts}
         excluded = [n for n in requested_nonces if n not in have]
-        n_total = len(computed_artifacts)
         if not n_total:
             raise ValueError("no nonce produced an artifact")
-    if use_trajectory:
-        # One nonce is one trial, exactly as in the prefill flow. The nonce's
-        # distance is the largest claimed margin (sphere.claimed_margin) among the steps where the
-        # validator disagreed with the reference (0.0 when it agreed
-        # everywhere); dist_threshold is the margin below which a disagreement
-        # is boundary jitter rather than a different computation. The same
-        # binomial test then runs over nonces with p_mismatch/fraud_threshold.
-        n_mismatch = 0
-        mismatch_nonces = []
-        for a in computed_artifacts:
-            traj = a.get("k_points_steps") or []
-            if not traj:
-                continue
-            m = a.get("n_sphere_mismatches")
-            if m is None or m < 0:
-                # -1 == no reference was teacher-forced, so nothing was
-                # compared. Counting it as zero mismatches would clear any
-                # prover whose trajectory the validator never looked at.
-                raise ValueError(
-                    f"nonce {a['nonce']}: no reference trajectory was compared")
-            d = float(a.get("mismatch_margin_max") or 0.0)
-            flagged = m > 0 and d > dist_threshold
-            n_mismatch += int(flagged)
-            per_nonce.append({"nonce": a["nonce"], "n_sphere_mismatches": m,
-                              "n_steps": len(traj), "mismatch_margin_max": d,
-                              "mismatch": flagged})
-            if flagged:
-                mismatch_nonces.append(a["nonce"])
-        p_value, fraud_detected = fraud_test(n_mismatch, n_total, p_mismatch, fraud_threshold)
-    else:
-        n_mismatch, mismatch_nonces = validate_artifacts(
-            computed_artifacts, validation_map, dist_threshold, k_dim
-        )
-        p_value, fraud_detected = fraud_test(n_mismatch, n_total, p_mismatch, fraud_threshold)
+    n_mismatch = 0
+    mismatch_nonces = []
+    for a in computed_artifacts:
+        traj = a.get("k_points_steps") or []
+        if not traj:
+            continue
+        m = a.get("n_sphere_mismatches")
+        if m is None or m < 0:
+            # -1 == no reference was teacher-forced, so nothing was
+            # compared. Counting it as zero mismatches would clear any
+            # prover whose trajectory the validator never looked at.
+            raise ValueError(
+                f"nonce {a['nonce']}: no reference trajectory was compared")
+        d = float(a.get("mismatch_margin_max") or 0.0)
+        flagged = m > 0 and d > dist_threshold
+        n_mismatch += int(flagged)
+        per_nonce.append({"nonce": a["nonce"], "n_sphere_mismatches": m,
+                          "n_steps": len(traj), "mismatch_margin_max": d,
+                          "mismatch": flagged})
+        if flagged:
+            mismatch_nonces.append(a["nonce"])
+    p_value, fraud_detected = fraud_test(n_mismatch, n_total, p_mismatch, fraud_threshold)
 
     result = {
         "n_total": n_total,
@@ -225,7 +162,7 @@ def run_validation(
         "n_excluded": len(excluded),
         "excluded_nonces": excluded,
     }
-    if use_trajectory and ref_vectors:
+    if ref_vectors:
         vector_score = score_vector_channel(computed_artifacts, ref_vectors)
         if vector_score is not None:
             result["vector_score"] = vector_score

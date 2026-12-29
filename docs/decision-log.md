@@ -12,6 +12,15 @@ anchor, and repointed the image builds at the tag.
 Matters because the package is being handed over to another organisation: a
 branch pin would silently start resolving to a different owner's HEAD.
 
+## 2026-12-29 — The vLLM 0.36 line runs the decode scheme only
+
+vLLM 0.36 has no V1 model runner, and the PREFILL scheme ran its own forward
+outside the scheduler. On V2 that forward failed on hybrid models (Qwen3.5,
+Qwen4) and could not lease KV blocks. The PREFILL scheme and all code that only
+it used are removed: its worker RPC, the KV lease, the L2 comparison of vectors.
+A PREFILL request gets HTTP 400. Decode derivations do not change, so decode
+artifacts stay comparable with gonka-poc 0.2.2.
+
 ## 2026-09-14 — PoC inputs always derive in a fresh buffer; in-place layout starts at block 1
 
 Two legacy-path defects made a miner's first-in-batch artifacts unreproducible

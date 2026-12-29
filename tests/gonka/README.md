@@ -17,7 +17,7 @@ current set of files — each module docstring says what it covers.
 
 There are also vLLM private-surface drift detectors at
 `tests/contract/test_api_surface.py` — pins the upstream
-symbols the `gonka_poc._compat.v0_25` shim depends on (class
+symbols the `gonka_poc._compat.v0_36` shim depends on (class
 names, dataclass fields, method signatures). Run on every vLLM pin bump.
 
 ### Live Tests (require running `gonka-vllm-serve`)
@@ -28,7 +28,7 @@ names, dataclass fields, method signatures). Run on every vLLM pin bump.
 | `test_live_grammar_degradation.py` | Structured output + enforced tokens replay; corrupted tokens don't crash engine; distance2 with grammar. |
 | `test_live_inference.py` | Basic chat, logprobs, structured output, temperature, seed determinism, max_tokens, top_logprobs. |
 | `test_live_validation.py` | Enforced token replay across params (temperature, seed, grammar, prompt lengths); corrupted tokens; text match; distance2. |
-| `test_live_poc.py` | PoC artifact generation, self-validation L2 < 0.2, batch generation, different block hashes, server-side validation. |
+| `test_live_poc.py` | Decode PoC: full chains, dependence on the block, validation in any batch, changed chain is fraud, PREFILL request refused. |
 | `test_live_logprobs_mode.py` | `processed_logprobs` vs `raw_logprobs` behaviour; -9999 clamping; per-request override; validation distance with matching/mismatched modes. |
 
 ### Shared Helpers

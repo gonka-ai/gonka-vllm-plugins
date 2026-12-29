@@ -32,21 +32,7 @@ _registered: bool = False
 def register() -> None:
     """vllm.general_plugins entry point. Idempotent.
 
-    Tasks performed (each guarded for repeated calls):
-      1. Route ``gonka_poc.*`` log records through vLLM's handler.
-      2. Install the KV borrow/return UTILITY methods on
-         ``vllm.v1.engine.core.EngineCore`` (via the version-dispatched
-         compat shim). ``load_general_plugins()`` runs inside the
-         engine-core process (pinned with version + contract test in the
-         shim's ``install_engine_core_poc_methods`` docstring), which is
-         the only process that owns the BlockPool -- class-level injection
-         here is what makes ``call_utility_async("gonka_poc_borrow_blocks",
-         ...)`` from the API server resolve. Harmless no-op in every other
-         process.
-
-    NOTE: we do NOT install the worker extension here -- that lives behind
-    the ``--worker-extension-cls gonka_poc.worker.PoCWorkerExtension`` CLI
-    flag, which vLLM consumes during ParallelConfig parsing.
+    Routes ``gonka_poc.*`` log records through vLLM's handler.
 
     The PoC API routes are registered by the engine itself, in
     ``vllm.entrypoints.openai.api_server.build_app``; the plugin does not
@@ -57,17 +43,6 @@ def register() -> None:
         return
 
     _adopt_vllm_logging()
-
-    try:
-        from gonka_poc._compat import current as _compat_current
-
-        _compat_current().install_engine_core_poc_methods()
-    except Exception as exc:
-        # Unsupported vllm minor / import quirk: validation degrades to the
-        # legacy abort-based path, never a crash at plugin load.
-        logger.debug(
-            "gonka_poc.plugin.register: EngineCore borrow install skipped: %s",
-            exc)
 
     _registered = True
 

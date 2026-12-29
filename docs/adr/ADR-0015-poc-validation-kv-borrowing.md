@@ -1,6 +1,7 @@
 # ADR-0015 — PoC validation on leased KV blocks (inference keeps running)
 
-**Status:** Accepted (2026-07-20).
+**Status:** Retired in the vLLM 0.36 line (2026-12-29): the PREFILL scheme is
+removed. Accepted 2026-07-20, valid for gonka-poc 0.2.x.
 **Port of:** gonka-ai/vllm branch `qd/combine-poc-and-inference`
 (052648bf4, 590616ab0, 32fda8c4f, cbe5380fc) into the plugin architecture.
 

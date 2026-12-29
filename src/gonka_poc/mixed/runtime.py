@@ -36,8 +36,8 @@ logger = init_logger(__name__)
 # sat on a codebook boundary, where cross-HW/backend fp jitter flips the snap; a
 # structured fraud pushes the query decisively into a wrong cell. The threshold that
 # separates the two (tau) is NOT applied here: it arrives with the validation request
-# as stat_test.dist_threshold, exactly like the prefill L2 threshold, so a validator
-# cannot move its own floor through the environment.
+# as stat_test.dist_threshold, so a validator cannot move its own floor through
+# the environment.
 
 def _vector_artifact_cfg(runner) -> bool:
     """poc_vector_artifacts enabled? The dim is the PoC's own k_dim and the window
@@ -55,9 +55,9 @@ def keep_q_step(step: int, debug: bool, va_on: bool) -> bool:
 
 
 def encode_sph_slices(q_host, block_hash, public_key, nonce, k_dim, debug):
-    """Wire-encode each kept step's q (one fp16-LE base64 row, vector_b64 codec).
-    Non-debug: a SEEDED k_dim-pick of the SPHERE_DIM coords per step — the SAME
-    sampler as prefill (random_pick_indices), NOT a leading slice — so prover and
+    """Wire-encode each kept step's q (one fp16-LE base64 row).
+    Non-debug: a SEEDED k_dim-pick of the SPHERE_DIM coords per step,
+    NOT a leading slice — so prover and
     validator select the identical coords from the (identical) step vector. The
     row's position in q_host IS its step (0 = prefill, 1..max_tokens = decode), so
     both sides seed the pick on the same (block_hash, public_key, nonce, step).
@@ -78,55 +78,6 @@ def encode_sph_slices(q_host, block_hash, public_key, nonce, k_dim, debug):
     return [encode_vector(row[idx_all[step]]) for step, row in enumerate(q_host)]
 
 
-def slice_sampling_metadata(sm, rows, device):
-    """Restrict a SamplingMetadata to `rows` (input_batch indices), so the sampler
-    runs on chat rows only. PoC rows have no sampling semantics; keeping them out
-    avoids stale/oversized penalty tensors and the per-row param mismatch."""
-    import dataclasses
-
-    from gonka_poc.poc.decode_random import pinned_to_device
-
-    idx = pinned_to_device(rows, torch.long, device)
-    keep = set(rows)
-    remap = {old: new for new, old in enumerate(rows)}
-
-    def take_t(t):
-        return None if t is None else t[idx]
-
-    def take_list(lst):
-        return [lst[i] for i in rows] if lst else lst
-
-    def remap_dict(d):
-        return None if d is None else {remap[k]: v for k, v in d.items() if k in keep}
-
-    sliced = dataclasses.replace(
-        sm,
-        temperature=take_t(sm.temperature),
-        top_p=take_t(sm.top_p),
-        top_k=take_t(sm.top_k),
-        generators=remap_dict(sm.generators) or {},
-        logprob_token_ids=remap_dict(sm.logprob_token_ids),
-        prompt_token_ids=take_t(sm.prompt_token_ids),
-        frequency_penalties=take_t(sm.frequency_penalties),
-        presence_penalties=take_t(sm.presence_penalties),
-        repetition_penalties=take_t(sm.repetition_penalties),
-        output_token_ids=take_list(sm.output_token_ids),
-        spec_token_ids=take_list(sm.spec_token_ids),
-        allowed_token_ids_mask=take_t(sm.allowed_token_ids_mask),
-        bad_words_token_ids=remap_dict(sm.bad_words_token_ids),
-    )
-    # enforced_next_token_ids: 0.20-only field (inference-validation feature,
-    # not decode-PoC). Slice it when the base engine carries it.
-    if hasattr(sm, "enforced_next_token_ids"):
-        sliced.enforced_next_token_ids = take_t(sm.enforced_next_token_ids)
-    return sliced
-
-
-
-
-
-
-
 @dataclass
 class PoCDecodeState:
     """Per-request decode state, carried across scheduler steps."""
@@ -141,8 +92,6 @@ class PoCDecodeState:
     prev_k: int = -1
     # full sphere_k trajectory: prefill k, then one per decode step.
     k_points_steps: list[int] = field(default_factory=list)
-    # the prefill artifact vector (base64), set at the prefill step.
-    vector_b64: str = ""
     n_sphere_mismatches: int = 0
     # validation reference trajectory (enforced_k_steps), or None for
     # generation. index 0 = prefill k, 1..N = decode-step k. Drives the per-step comparison.
@@ -212,23 +161,22 @@ def get_decode_manager(runner) -> "PoCMixedDecodeManager":
 def setup_decode_poc(runner, poc_requests) -> bool:
     """Entry hook (called from gpu_model_runner before _prepare_inputs).
 
-    For each decode-PoC request (max_tokens>0): grab a state slot + refresh its
+    For each PoC request: grab a state slot + refresh its
     per-request decode step counter. KV is pure dynamic: the scheduler-allocated
     paged block-table row already drives decode (see below).
 
-    Returns True if any decode-PoC is active this step, signalling the caller to
-    route the batch through the unified step-driven path. Returns False when there
-    are no decode-PoC requests. Generation and validation both run here; validation
+    Returns True if any PoC row is active this step, signalling the caller to
+    route the batch through the unified step-driven path. Generation and
+    validation both run here; validation
     carries its reference trajectory in PoCDecodeState.reference (aligned compare).
     """
-    decode_reqs = [r for r in poc_requests if r.poc_params.max_tokens > 0]
-    if not decode_reqs:
+    if not poc_requests:
         return False
     mgr = get_decode_manager(runner)
     # Pure dynamic KV: the scheduler allocated real (paged) blocks via the
     # manager, so _prepare_inputs already built the correct block-table row +
     # slot_mapping. We only track decode state (step + reference trajectory).
-    for r in decode_reqs:
+    for r in poc_requests:
         pp = r.poc_params
         # Emit-once: overshoot steps (pipelined after finish) get no state.
         if max(0, r.num_computed_tokens - pp.seq_len) >= pp.max_tokens:
@@ -290,13 +238,13 @@ def build_unified_mixed_batch_inputs(
     chat_positions: torch.Tensor,
     poc_req_ids: set,
     num_total_tokens: int,
-    batch_view: tuple | None = None,
-    req_views: dict | None = None,
+    batch_view: tuple,
+    req_views: dict,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[dict]]:
     """Build unified inputs for mixed batch (chat + PoC in same forward).
 
     CRITICAL: Preserves scheduler's token order to match slot_mapping.
-    Tokens are built in the exact order of runner.input_batch.req_ids.
+    Tokens are built in the exact order of the batch's request ids.
 
     Args:
         scheduler_output: The scheduler output with token counts
@@ -305,6 +253,8 @@ def build_unified_mixed_batch_inputs(
         chat_positions: Chat positions [num_total_tokens]
         poc_req_ids: Set of PoC request IDs
         num_total_tokens: Total scheduled tokens (chat + PoC)
+        batch_view: (num_reqs, req_ids) of the batch
+        req_views: req_id -> per-request view of the PoC rows
 
     Returns:
         Tuple of:
@@ -313,17 +263,8 @@ def build_unified_mixed_batch_inputs(
         - poc_position_mask: [num_total_tokens] bool tensor (True = PoC)
         - poc_metadata: List of dicts with PoC request info
     """
-    from gonka_poc.poc.gpu_random import generate_inputs
-
     hidden_size = runner.model_config.get_hidden_size()
-    # batch_view: (num_reqs, req_ids) — plain metadata handed in by the caller
-    # so this works on either runner (V1 exposes runner.input_batch; V2 keeps
-    # the batch local to execute_model). No tensor copies.
-    if batch_view is not None:
-        num_reqs, req_ids = batch_view
-    else:
-        num_reqs = runner.input_batch.num_reqs
-        req_ids = runner.input_batch.req_ids
+    num_reqs, req_ids = batch_view
 
     tokens_per_req = [scheduler_output.num_scheduled_tokens[req_id]
                       for req_id in req_ids]
@@ -359,10 +300,7 @@ def build_unified_mixed_batch_inputs(
             continue
 
         if req_id in poc_req_ids:
-            # req_views: runner-agnostic per-request view (V1 keeps objects,
-            # V2 columnar tensors); fall back to the V1 store when absent.
-            req_state = (req_views[req_id] if req_views is not None
-                         else runner.requests[req_id])
+            req_state = req_views[req_id]
             poc_params = req_state.poc_params
             seq_len = poc_params.seq_len
             mgr = getattr(runner, "_poc_mixed_decode_mgr", None)
@@ -394,43 +332,29 @@ def build_unified_mixed_batch_inputs(
                     'decode_state': st, 'decode_step': decode_step,
                 })
                 offset += 1
-            elif (poc_params.max_tokens > 0
-                  and req_state.num_computed_tokens >= seq_len):
+            elif req_state.num_computed_tokens >= seq_len:
                 # Stale row: already emitted and freed (st is None),
                 # but the async scheduler gave it one more step. Otherwise it would
-                # take the prefill path (generate_inputs + host-sync per row).
+                # regenerate its prompt.
                 # No output needed: zeros, mask False, no metadata.
                 unified_embeds[offset:offset + num_tokens].zero_()
                 unified_positions[offset:offset + num_tokens] = (
                     chat_positions[offset:offset + num_tokens])
                 offset += num_tokens
             else:
-                # Prefill (prefill-only PoC, or the prefill step of a decode-PoC).
+                # The prompt of a new chain.
+                from gonka_poc.poc.decode_random import generate_decode_prompt
                 poc_len = num_tokens
-                if poc_params.max_tokens > 0:
-                    from gonka_poc.poc.decode_random import generate_decode_prompt
-                    poc_embeds = generate_decode_prompt(
-                        poc_params.block_hash, poc_params.public_key,
-                        poc_params.nonce, dim=hidden_size, seq_len=poc_len,
-                        device=runner.device, dtype=runner.dtype)
-                else:
-                    poc_embeds = generate_inputs(
-                        poc_params.block_hash,
-                        poc_params.public_key,
-                        [poc_params.nonce],
-                        dim=hidden_size,
-                        seq_len=poc_len,
-                        device=runner.device,
-                        dtype=runner.dtype,
-                    ).squeeze(0)  # [poc_len, hidden]
+                poc_embeds = generate_decode_prompt(
+                    poc_params.block_hash, poc_params.public_key,
+                    poc_params.nonce, dim=hidden_size, seq_len=poc_len,
+                    device=runner.device, dtype=runner.dtype)
                 unified_embeds[offset:offset + poc_len] = poc_embeds
                 unified_positions[offset:offset + poc_len] = torch.arange(
                     poc_len, device=runner.device, dtype=chat_positions.dtype
                 )
                 poc_position_mask[offset:offset + poc_len] = True
-                # Pseudo token ids for the prefill rows (token-id-routed models only):
-                # same derivation as the prefill scheme, so both schemes see the
-                # same ids for a nonce.
+                # Pseudo token ids for the prompt rows (token-id-routed models only).
                 native = getattr(runner, "_poc_native", None)
                 if native is not None and getattr(native, "token_id_vocab", 0):
                     from gonka_poc.poc.gpu_random import derive_pseudo_input_ids
@@ -535,12 +459,10 @@ def process_poc_outputs_from_hidden(
     poc_metadata: list[dict],
 ) -> dict[str, "PoCOutput"]:
     from vllm.v1.outputs import PoCOutput
-    from gonka_poc.poc.gpu_random import apply_haar_rotation
     from gonka_poc.poc.decode_random import (
         random_pick_indices_decode, decode_base_seeds, random_pick_indices_gpu,
         pinned_to_device,
     )
-    from gonka_poc.poc.data import encode_vector
     from gonka_poc.poc.sphere import (
         SPHERE_DIM, claimed_margin, get_sphere_codebook, project_to_sphere,
         snap_with_scores,
@@ -558,8 +480,7 @@ def process_poc_outputs_from_hidden(
 
     # Decode steps are the hot path; collect them and run ONE batched set of GPU
     # ops for the whole nonce-batch below (was a per-nonce Python loop = B× the
-    # kernel launches). Prefill-only / prefill-step PoCs (rare, once per request)
-    # stay inline.
+    # kernel launches). Prompt steps (once per request) stay inline.
     decode_metas = []
 
     for meta in poc_metadata:
@@ -576,17 +497,6 @@ def process_poc_outputs_from_hidden(
         last_hidden = last_hidden / (last_hidden.norm() + 1e-8)
         hidden_size = last_hidden.shape[-1]
 
-        def _vector_b64():
-            idx = random_pick_indices_decode(
-                poc_params.block_hash, poc_params.public_key, [nonce],
-                hidden_size, poc_params.k_dim, runner.device)
-            xk = last_hidden[idx[0]]
-            yk = apply_haar_rotation(
-                poc_params.block_hash, poc_params.public_key, [nonce],
-                xk.unsqueeze(0), runner.device)[0]
-            yk = yk / (yk.norm() + 1e-8)
-            return encode_vector(yk.half().cpu().numpy())
-
         def _sphere_from_idx(sph):
             """hidden -> (sphere index, non-finite mask, scores, pre-snap slice) as
             [1]/[1]/[1, SPHERE_POINTS]/[1, SPHERE_DIM] TENSORs (no .item(), so the chain stays on
@@ -596,10 +506,7 @@ def process_poc_outputs_from_hidden(
             return k_, bad_, scores_, xk_sphere
 
         if st is None:
-            # Prefill-only PoC: just the vector_b64 artifact.
-            poc_outputs[meta['req_id']] = PoCOutput(
-                nonce=nonce, vector_b64=_vector_b64())
-            continue
+            raise RuntimeError(f"PoC nonce {nonce}: prompt row has no decode state")
 
         # Prefill step of a decode-PoC: compute the prefill sphere_k (k0) and start
         # the on-device trajectory. Decode is scored on k_points_steps; the chain

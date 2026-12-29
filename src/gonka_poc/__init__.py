@@ -1,14 +1,12 @@
 """gonka-poc: out-of-tree vLLM plugin for Gonka Proof-of-Compute (PoC v2).
 
 This package ships as a standalone pip-installable plugin that targets a vllm
-build carrying the PoC engine seams (0.25.x). It provides two integration
-surfaces:
+0.36 build carrying the PoC engine seams. It runs the DECODE scheme only, on
+the V2 model runner:
 
-1. ``vllm.general_plugins`` entry point (:func:`gonka_poc.plugin.register`)
-   that adopts vLLM's logging and installs the EngineCore KV borrow/return
-   utility methods for leased-block validation (ADR-0015).
-2. ``--worker-extension-cls gonka_poc.worker.PoCWorkerExtension`` exposing
-   ``execute_poc_decode`` to vLLM's ``collective_rpc``.
+1. The scheduler and the model runner call :mod:`gonka_poc.mixed`.
+2. ``vllm.general_plugins`` entry point (:func:`gonka_poc.plugin.register`)
+   adopts vLLM's logging.
 
 The PoC HTTP routes are registered by the engine itself, in
 ``vllm.entrypoints.openai.api_server.build_app`` -- the server is started with

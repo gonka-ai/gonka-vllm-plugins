@@ -70,14 +70,11 @@ def test_poc_row_indices_follow_the_batch_order(monkeypatch):
 
 
 @pytest.mark.parametrize("poc_graphs", [False, True])
-def test_gating_flag_comes_from_the_runner_or_its_dispatcher(monkeypatch, poc_graphs):
-    v2 = _loaded_bridge(monkeypatch, poc_graphs=poc_graphs)
-    v1 = _loaded_bridge(
-        monkeypatch, cudagraph_dispatcher=SimpleNamespace(poc_graphs=poc_graphs))
-    for bridge in (v1, v2):
-        assert bridge.gated is poc_graphs
-        bridge.set_active(True)
-        assert bridge.native.active is poc_graphs
+def test_gating_flag_comes_from_the_runner(monkeypatch, poc_graphs):
+    bridge = _loaded_bridge(monkeypatch, poc_graphs=poc_graphs)
+    assert bridge.gated is poc_graphs
+    bridge.set_active(True)
+    assert bridge.native.active is poc_graphs
 
 
 def _assert_chat_passes_and_poc_is_refused(monkeypatch, bridge):
@@ -87,16 +84,16 @@ def _assert_chat_passes_and_poc_is_refused(monkeypatch, bridge):
     monkeypatch.setattr(
         bridge_mod.mixed_decode, "build_unified_mixed_batch_inputs",
         lambda *a, **k: (torch.zeros(1, 4), None, torch.ones(1), None))
-    with pytest.raises(RuntimeError, match="VLLM_USE_V2_MODEL_RUNNER=0"):
+    with pytest.raises(RuntimeError, match="did not pass them"):
         bridge.pre_forward(None, None, 1, batch_view=(1, ["p"]))
 
 
-def test_v2_multimodal_model_loads_and_refuses_poc_rows(monkeypatch):
+def test_multimodal_model_refuses_poc_rows_without_its_embeds(monkeypatch):
     bridge = _loaded_bridge(monkeypatch, supports_mm_inputs=True, poc_graphs=True)
     _assert_chat_passes_and_poc_is_refused(monkeypatch, bridge)
 
 
-def test_v2_prompt_embeds_model_loads_and_refuses_poc_rows(monkeypatch):
+def test_prompt_embeds_model_refuses_poc_rows_without_its_embeds(monkeypatch):
     bridge = _loaded_bridge(monkeypatch, enable_prompt_embeds=True, poc_graphs=True)
     _assert_chat_passes_and_poc_is_refused(monkeypatch, bridge)
 

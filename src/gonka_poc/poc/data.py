@@ -8,19 +8,18 @@ from scipy.stats import binomtest
 
 
 # Default validation parameters
-DEFAULT_DIST_THRESHOLD = 0.02
 DEFAULT_P_MISMATCH = 0.001
 DEFAULT_FRAUD_THRESHOLD = 0.01
-# Decode: the snap margin above which a teacher-forced disagreement counts as a
+# The snap margin above which a teacher-forced disagreement counts as a
 # different computation rather than boundary jitter. Sent by the chain as
-# stat_test.dist_threshold for decode models; this is only the fallback.
+# stat_test.dist_threshold; this is only the fallback.
 DEFAULT_MARGIN_TAU = 0.025
 
 
 @dataclass
 class Artifact:
-    """Single nonce artifact. Prefill PoC carries vector_b64; decode PoC carries the
-    sphere_k trajectory (k_points_steps) and leaves vector_b64 empty."""
+    """Single nonce artifact: the sphere_k trajectory (k_points_steps).
+    vector_b64 is always empty; MLNode requires the key on the wire."""
     nonce: int
     vector_b64: str
     k_points_steps: Optional[List[int]] = None
@@ -55,7 +54,7 @@ def fraud_test(
     Run binomial test for fraud detection.
     
     Args:
-        n_mismatch: Number of nonces where vectors differ beyond threshold
+        n_mismatch: Number of nonces whose margin is beyond the threshold
         n_total: Total nonces checked
         p_mismatch: Expected mismatch rate for honest nodes (baseline)
         fraud_threshold: p-value below which fraud is detected

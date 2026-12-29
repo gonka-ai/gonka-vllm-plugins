@@ -1,9 +1,7 @@
 """Version-dispatched compat shim isolating private vLLM API touchpoints.
 
 The plugin is pinned in ``pyproject.toml`` to the vllm minors registered in
-:data:`_DISPATCH`. Across those minors some private structures
-(CommonAttentionMetadata, kv_caches layout, internal model_runner attributes)
-may shift; we localise every such touchpoint inside one of the ``vN_M.py``
+:data:`_DISPATCH`. Every private touchpoint lives in one of the ``vN_M.py``
 modules in this package.
 
 Selection happens LAZILY -- the first call to :func:`current` imports the
@@ -14,15 +12,14 @@ Usage (the ONLY supported form -- see history below for why)::
 
     from gonka_poc._compat import current
     compat = current()
-    md = compat.build_common_attention_metadata(...)
+    await compat.abort_all_requests(engine_client)
 
 History: an earlier revision exposed ``current`` as an ``lru_cache``-wrapped
 function and tried to dual-publish it via PEP 562 ``__getattr__`` so
 ``_compat.current.<symbol>`` would also work. The PEP 562 path silently lost
 to real-attribute lookup for ``from gonka_poc._compat import current``
 (Python binds the function object directly, bypassing ``__getattr__``), so
-the first ``compat.build_common_attention_metadata(...)`` call raised
-``AttributeError`` and crashed the PoC forward. The contract is now:
+the first ``compat.<symbol>(...)`` call raised ``AttributeError``. The contract is now:
 ``current`` is a plain function, call it to get the module.
 
 Add a new ``vN_M.py`` AND register it in :data:`_DISPATCH` when porting to a
@@ -63,10 +60,6 @@ def _detect_vllm_version() -> Tuple[int, ...]:
 
 # Map of (major, minor) -> module name within this package.
 _DISPATCH: Mapping[Tuple[int, int], str] = {
-    (0, 25): "gonka_poc._compat.v0_25",
-    (0, 28): "gonka_poc._compat.v0_28",
-    (0, 30): "gonka_poc._compat.v0_30",
-    (0, 33): "gonka_poc._compat.v0_33",
     (0, 36): "gonka_poc._compat.v0_36",
 }
 

@@ -89,10 +89,7 @@ class CallbackSender:
                     self._buffer.clear()
                     self._pending_payload = {
                         **self._metadata,
-                        # decode PoC adds the sphere_k trajectory; the vector
-                        # window (poc_vector_artifacts/debug) adds sph_values_steps.
-                        # Absent fields leave no key, so prefill payloads stay
-                        # byte-unchanged.
+                        # sph_values_steps only with poc_vector_artifacts/debug.
                         "artifacts": [_artifact_payload(a) for a in artifacts_to_send],
                         "encoding": {"dtype": "f16", "k_dim": self.k_dim, "endian": "le"},
                     }

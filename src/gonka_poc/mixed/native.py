@@ -352,9 +352,8 @@ class PoCNativeState:
         self.hidden_size = hidden_size
         self.num_layers = num_layers
         self.max_tokens = max_tokens
-        # Whether the wrappers run. They are exact identity for chat rows and
-        # for the prefill scheme's own forward (mask False), so the runner
-        # turns them off for forwards and cudagraphs without decode-PoC rows
+        # Whether the wrappers run. They are exact identity for chat rows, so
+        # the runner turns them off for forwards and cudagraphs without PoC rows
         # (PoCRunnerBridge.set_active). A compiled forward is traced once and
         # keeps them: the flag stays True there.
         self.active = True
@@ -552,8 +551,7 @@ class PoCNativeState:
         So per step there is NO host string-hashing, NO device->host sync, and the
         captured graph (which only READS the buffer) needs no recapture. Rows with
         block_hash None get base 0 (masked out anyway). row_route_pks[i] is the
-        participant key a decode-PoC row binds its routes to; None for
-        prefill-only PoC rows."""
+        participant key a PoC row binds its routes to; None for chat rows."""
         if not self._route_base:
             return
         if row_route_pks is None:

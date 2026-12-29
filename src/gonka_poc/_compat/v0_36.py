@@ -1,27 +1,42 @@
 """Compat shim for vLLM 0.36.
 
-``CommonAttentionMetadata`` only gained the optional
-``mamba_prefill_checkpoints``, so every touchpoint is the 0.30 one.
+The decode scheme runs inside vLLM's own scheduler and model runner, so the
+only private surface left is the list of in-flight requests on ``AsyncLLM``.
 """
-
 from __future__ import annotations
 
-from gonka_poc._compat.v0_30 import (
-    abort_all_requests,
-    borrow_poc_blocks,
-    build_attn_metadata_per_group,
-    build_common_attention_metadata,
-    get_kv_cache_pool,
-    install_engine_core_poc_methods,
-    return_poc_blocks,
-)
+import logging
+from typing import Any
 
-__all__ = [
-    "build_common_attention_metadata",
-    "build_attn_metadata_per_group",
-    "get_kv_cache_pool",
-    "abort_all_requests",
-    "install_engine_core_poc_methods",
-    "borrow_poc_blocks",
-    "return_poc_blocks",
-]
+logger = logging.getLogger(__name__)
+
+
+async def abort_all_requests(engine_client: Any) -> int:
+    """Abort every in-flight request before a mining round takes the node.
+
+    ``EngineClient`` has no public list of requests. ``AsyncLLM`` keeps them in
+    ``output_processor.request_states`` (vllm/v1/engine/async_llm.py), keyed by
+    INTERNAL request id, so ``abort`` needs ``internal=True``: without it the
+    ids are not found and nothing is aborted, with no error.
+
+    Returns the number of aborted requests. Never raises: the 503 gate still
+    keeps new requests out.
+    """
+    states = getattr(
+        getattr(engine_client, "output_processor", None), "request_states", None)
+    if not isinstance(states, dict):
+        logger.warning("abort_all_requests: %s has no request_states; "
+                       "in-flight requests keep running",
+                       type(engine_client).__name__)
+        return 0
+    aborted = 0
+    for rid in list(states):
+        try:
+            await engine_client.abort(rid, internal=True)
+            aborted += 1
+        except Exception as exc:  # noqa: BLE001 -- best effort, never raise
+            logger.warning("abort_all_requests: abort(%s) failed: %s", rid, exc)
+    return aborted
+
+
+__all__ = ["abort_all_requests"]

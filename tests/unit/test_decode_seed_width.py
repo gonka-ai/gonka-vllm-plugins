@@ -13,11 +13,7 @@ import pytest
 import torch
 
 from gonka_poc.poc import decode_random as dr
-from gonka_poc.poc.gpu_random import (
-    _normal,
-    _seed_from_string,
-    generate_inputs_concat_murmur,
-)
+from gonka_poc.poc.gpu_random import _normal, _seed_from_string
 
 BH = "ab" * 32
 PK = "02" + "11" * 32
@@ -48,7 +44,6 @@ def test_base_separates_legacy_collision():
 
 
 def test_route_seed_binds_public_key():
-    assert dr.route_base_seed(BH, 7, 3) == f"{BH}_n7_route_layer_3"
     a = dr.route_base_seed(BH, 7, 3, "02aa")
     b = dr.route_base_seed(BH, 7, 3, "02bb")
     assert _seed_from_string(a) != _seed_from_string(b)
@@ -56,10 +51,6 @@ def test_route_seed_binds_public_key():
 
 def test_decode_prompt_shares_no_prefix_on_legacy_collision():
     n1, n2 = _legacy_collision()
-    # concat-murmur's first segment comes from the legacy seed itself.
-    concat = generate_inputs_concat_murmur(BH, PK, [n1, n2], dim=64, seq_len=16,
-                                           device="cpu")
-    assert torch.equal(concat[0, :2], concat[1, :2])
     p1 = dr.generate_decode_prompt(BH, PK, n1, dim=64, seq_len=16, device="cpu")
     p2 = dr.generate_decode_prompt(BH, PK, n2, dim=64, seq_len=16, device="cpu")
     assert p1.shape == (16, 64)

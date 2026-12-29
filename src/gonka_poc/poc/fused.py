@@ -167,7 +167,7 @@ def reflect_rows(x, table, row_group, mask):
 
 
 def householder(x, v):
-    """gpu_random.apply_householder(x, v) with v already in x.dtype."""
+    """x - 2*(x.v)*v with v already in x.dtype."""
     d = x.shape[-1]
     lines = x.numel() // d
     dot = (x * v).sum(dim=-1, keepdim=True)
