@@ -23,6 +23,7 @@ def _artifact_payload(a) -> dict:
 
 POC_CALLBACK_INTERVAL_SEC = float(os.environ.get("POC_CALLBACK_INTERVAL_SEC", "5"))
 POC_CALLBACK_MAX_ARTIFACTS = int(os.environ.get("POC_CALLBACK_MAX_ARTIFACTS", "1000000"))
+POC_CALLBACK_TIMEOUT_SEC = 10.0
 POC_CALLBACK_RETRY_BACKOFF_SEC = 1.0
 POC_CALLBACK_RETRY_MAX_BACKOFF_SEC = 30.0
 POC_CALLBACK_MAX_RETRIES = int(os.environ.get("POC_CALLBACK_MAX_RETRIES", "10"))
@@ -47,7 +48,9 @@ class CallbackSender:
         
         self._buffer: deque[Artifact] = deque()
         self._metadata: Dict[str, Any] = {}
-        self._pending_payload: Optional[Dict] = None
+        self._pending: List[Artifact] = []
+        # Largest batch to try next while a backlog is being worked off; None = everything buffered.
+        self._batch_limit: Optional[int] = None
         self._task: Optional[asyncio.Task] = None
     
     def add_artifacts(self, artifacts: List[Artifact], metadata: Dict[str, Any]):
@@ -62,9 +65,36 @@ class CallbackSender:
     def clear(self):
         """Clear all buffered artifacts."""
         self._buffer.clear()
-        self._pending_payload = None
-    
-    
+        self._pending = []
+        self._batch_limit = None
+
+    def _take_batch(self) -> List[Artifact]:
+        n = len(self._buffer)
+        if self._batch_limit is None or self._batch_limit >= n:
+            self._batch_limit = None
+        else:
+            n = self._batch_limit
+        return [self._buffer.popleft() for _ in range(n)]
+
+    def _split_pending(self):
+        """Halve the batch that failed and put its tail back at the head of the buffer.
+
+        A callback has a fixed time to finish. Artifacts pile up while one fails, so
+        without this the next one is larger still, and on a slow link it never fits
+        that time again: nothing more is delivered until the round ends."""
+        keep = max(1, len(self._pending) // 2)
+        self._buffer.extendleft(reversed(self._pending[keep:]))
+        self._pending = self._pending[:keep]
+        self._batch_limit = keep
+
+    def _payload(self, artifacts: List[Artifact]) -> Dict[str, Any]:
+        return {
+            **self._metadata,
+            # sph_values_steps only with poc_vector_artifacts/debug.
+            "artifacts": [_artifact_payload(a) for a in artifacts],
+            "encoding": {"dtype": "f16", "k_dim": self.k_dim, "endian": "le"},
+        }
+
     async def run(self):
         """Main sender loop - batches and sends with retry-until-stop."""
         last_send_time = time.time()
@@ -77,44 +107,44 @@ class CallbackSender:
                 
                 current_time = time.time()
                 should_send = (
-                    (self._buffer or self._pending_payload) and
-                    (current_time - last_send_time >= POC_CALLBACK_INTERVAL_SEC)
+                    (self._buffer or self._pending) and
+                    (self._batch_limit is not None or
+                     current_time - last_send_time >= POC_CALLBACK_INTERVAL_SEC)
                 )
                 
                 if not should_send:
                     continue
                 
-                if self._pending_payload is None and self._buffer:
-                    artifacts_to_send = list(self._buffer)
-                    self._buffer.clear()
-                    self._pending_payload = {
-                        **self._metadata,
-                        # sph_values_steps only with poc_vector_artifacts/debug.
-                        "artifacts": [_artifact_payload(a) for a in artifacts_to_send],
-                        "encoding": {"dtype": "f16", "k_dim": self.k_dim, "endian": "le"},
-                    }
+                if not self._pending and self._buffer:
+                    self._pending = self._take_batch()
                     retry_attempt = 0
                 
-                if self._pending_payload:
+                if self._pending:
                     retry_attempt += 1
-                    success = await self._send_callback(session, self._pending_payload, retry_attempt)
+                    send_start = time.monotonic()
+                    success = await self._send_callback(session, self._payload(self._pending), retry_attempt)
                     if success:
                         if retry_attempt > 1:
                             logger.info(f"Callback to {self.callback_url} succeeded after {retry_attempt} attempts")
-                        self._pending_payload = None
+                        self._pending = []
+                        # Grow only when twice as much would also have fit the timeout.
+                        if (self._batch_limit is not None and
+                                time.monotonic() - send_start < POC_CALLBACK_TIMEOUT_SEC / 2):
+                            self._batch_limit *= 2
                         backoff = POC_CALLBACK_RETRY_BACKOFF_SEC
                         retry_attempt = 0
                         last_send_time = current_time
                     elif retry_attempt >= POC_CALLBACK_MAX_RETRIES:
-                        n_artifacts = len(self._pending_payload.get('artifacts', []))
+                        n_artifacts = len(self._pending)
                         logger.error(f"Callback to {self.callback_url} failed after {retry_attempt} attempts, dropping {n_artifacts} artifacts")
-                        self._pending_payload = None
+                        self._pending = []
                         backoff = POC_CALLBACK_RETRY_BACKOFF_SEC
                         retry_attempt = 0
                         last_send_time = current_time
                     else:
                         if retry_attempt == 1 or retry_attempt % 10 == 0:
                             logger.warning(f"Callback to {self.callback_url} failed (attempt {retry_attempt}/{POC_CALLBACK_MAX_RETRIES}, next backoff {backoff:.1f}s)")
+                        self._split_pending()
                         await asyncio.sleep(backoff)
                         backoff = min(backoff * 2, POC_CALLBACK_RETRY_MAX_BACKOFF_SEC)
     
@@ -124,7 +154,7 @@ class CallbackSender:
             async with session.post(
                 f"{self.callback_url}/generated",
                 json=payload,
-                timeout=aiohttp.ClientTimeout(total=10)
+                timeout=aiohttp.ClientTimeout(total=POC_CALLBACK_TIMEOUT_SEC)
             ) as resp:
                 if resp.status < 400:
                     logger.debug(f"Callback sent: {len(payload.get('artifacts', []))} artifacts")
@@ -235,7 +265,7 @@ class CallbackQueue:
                     async with self._session.post(
                         url_path,
                         json=payload,
-                        timeout=aiohttp.ClientTimeout(total=10)
+                        timeout=aiohttp.ClientTimeout(total=POC_CALLBACK_TIMEOUT_SEC)
                     ) as resp:
                         if resp.status < 400:
                             if attempt > 1:

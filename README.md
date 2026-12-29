@@ -81,6 +81,8 @@ step `n_groups * node_count`.
 
 With `url`, the node sends artifacts to `{url}/generated` each
 `POC_CALLBACK_INTERVAL_SEC` seconds (default 5) and verdicts to `{url}/validated`.
+A batch that fails is halved before the retry, so one nonce can arrive twice.
+A chat request that PoC aborts ends with HTTP 503, or with an error event in a stream.
 
 ## Limits
 
